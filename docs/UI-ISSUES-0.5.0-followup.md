@@ -2,7 +2,7 @@
 
 记录日期：2026-11-12
 
-状态：问题 1、2、3 均已修复并实机验证。
+状态：问题 1、2、3 均已修复并实机验证；问题 4 已确定方案 B，待实施。
 
 来源：用户实机使用 0.5.0 安装版时提交的截图与描述。
 
@@ -14,6 +14,7 @@
 | 2 | 任务**完成**后上方信息消失（问题 1 只修了一半） | ✅ 已修复（草稿区常驻，承办任务后只读） |
 | 3a | 无空白草稿时二次启动新开空窗口 | ✅ 已修复（改为叫回已有窗口） |
 | 3b | 多窗口时点任务栏图标无法呼出窗口 | ✅ 已修复（激活任一窗口即整组还原；见该节的「能做到什么」） |
+| 4 | GIF 动图会被压缩成静态图 | 📋 方案已确定（方案 B，待实施） |
 
 ---
 
@@ -698,6 +699,60 @@ public static RecallAction Decide(int windowCount, bool hasBlankDraft) =>
 单窗口场景用此法能稳定跑通（点击后 `MIN → NRM`），说明点击注入本身有效，多窗口下 `MIN,MIN,MIN` 保持不动的结果可信。
 
 另外注意：本机任务栏按钮坐标需先定位——UIA 在 Win11 任务栏上取不到按钮（`MSTaskListWClass` 的子元素数为 0），只能靠截图找图标颜色（ImgZip 图标底色 `#7B3F8C`）反推 x 坐标。
+
+---
+
+## 问题 4：GIF 动图会被压缩成静态图
+
+记录日期：2026-12-02
+状态：方案已确定（2026-12-02 确认采纳方案 B，待实施，暂未修改代码）。
+
+### 现象
+
+来源包含 GIF 动图时，压缩后的输出变成静态图（丢失动画帧）。用户反馈希望评估能否识别图片是否为动图，至少忽略掉 GIF。
+
+### 根因
+
+1. PC 端 `worker/imgzip-worker.ps1:224` 与 NAS 端 `worker/nas-worker.sh:156` 在构建待压缩清单时均按扩展名无条件纳入 `.gif`（`.jpg/.jpeg/.png/.webp/.gif`）。
+2. UI 侧 `src/ImgZip.App/MainWindow.xaml.cs:168`（`FileOpenPicker`）、`src/ImgZip.Core/MainViewModel.cs:22,255`（提示文案）与 `README.md:5` 同样将 GIF 列为支持格式。
+3. 常用预设会转码为 JPEG/WebP 或附加缩放参数；`caesiumclt`（1.4.0 / `libcaesium`）处理时按静态帧输出，导致动图丢帧。
+
+### 动图识别技术可行性
+
+PC 端（PowerShell / .NET）与 NAS 端（纯 Bash + coreutils）均可在**不引入任何外部依赖**的前提下完成动图检测：
+
+| 格式 | 检测方式 | 复杂度与开销 |
+| --- | --- | --- |
+| **GIF** | 直接按 `.gif` 扩展名跳过；若要区分单帧静态 GIF 与多帧动图，需解析 GIF87a/GIF89a 块结构统计 Image Descriptor（`0x2C`）是否 ≥ 2 | 直接跳过最简单；按块判多帧在 PC 端较容易，但在 NAS 纯 Bash 中复杂度偏高且收益有限 |
+| **Animated WebP** | O(1) 文件头判定，仅需读取前 21 字节：校验 `RIFF....WEBP` + `VP8X` 块 + 第 20 字节的 `ANIM` 标志位（`byte[20] & 0x02`） | PC 与 NAS 均只需数行代码，零误判 |
+| **APNG** | 按 PNG 规范，`acTL`（Animation Control）chunk 必须出现在首个 `IDAT` chunk 之前；顺序扫描 chunk 长度与类型，遇 `acTL` 判为动图、遇 `IDAT` 或 `IEND` 即停止 | 无需解码像素，仅读文件头若干字节 |
+| **JPEG** | 无动画格式 | 无需检测 |
+
+### 候选方案（未实施）
+
+- **方案 A（最小改动：直接忽略 `.gif`）**
+  - 从 PC/NAS 待压缩扩展名列表中移除 `.gif`，并同步更新文件选择器与提示文案。
+  - 优点：实现最简单、风险最低。
+  - 缺点：不拦截动图 WebP 与 APNG。
+- **方案 B（推荐：忽略 `.gif` + 轻量文件头识别动图 WebP / APNG）**
+  - 直接忽略所有 `.gif`，并对 `.webp`（`VP8X` + `ANIM` 位）和 `.png`（`IDAT` 前是否存在 `acTL`）做零依赖头检测，识别为动图的一律跳过。
+  - 优点：兼顾所有常见动图格式，PC 与 NAS 逻辑对等且性能开销极低。
+- **方案 C（全格式精确判多帧，含单帧 GIF 仍压缩）**
+  - 在方案 B 基础上解析 GIF 帧数。因静态单帧 GIF 场景很少、NAS 端纯 Bash 解析与维护成本高，不推荐。
+
+### 与「复制其他文件」的联动
+
+`worker/imgzip-worker.ps1:226-229` 与 `worker/nas-worker.sh:157` 现有逻辑会把非待压缩普通文件计入 `skipped`，并在单文件夹且勾选 `copySkippedFiles` 时原样复制。跳过 GIF / 动图后可天然复用该链路：不压缩、不丢帧，归档文件夹时直接原样保留。
+
+### 用户的决定（2026-12-02）
+
+1. **采纳方案 B（自动跳过动图）**：直接忽略所有 `.gif`，并对 `.webp`（检查 `RIFF....WEBP` + `VP8X` + 第 20 字节 `ANIM` 位）与 `.png`（检查首个 `IDAT` 前是否存在 `acTL` 块）做零依赖文件头检测，识别为动图的一律跳过不压缩。
+2. **复制联动**：被跳过的动图统一计入 `skipped`；单文件夹且勾选「复制其他文件」时自动原样复制保留，未勾选时仅跳过。
+3. **界面提示与选择器**：文件选择器移除 `.gif`，界面文案同步改为明确说明「自动跳过动图」（如「支持 JPG、PNG、WebP，自动跳过动图」）。
+4. **后续实施清单（备查）**：
+   - 执行层：`worker/imgzip-worker.ps1` 与 `worker/nas-worker.sh` 移除 `.gif` 压缩清单项，新增 `.webp` / `.png` 零依赖动图头检测（读头失败时保守回退，不中断枚举）。
+   - UI 与文档：`src/ImgZip.App/MainWindow.xaml.cs`、`src/ImgZip.Core/MainViewModel.cs`、`README.md`、`docs/PROTOCOL.md`。
+   - 测试与变异验证：`tests/ImgZip.Tests` 与 `tests/nas-worker-copy.sh` 覆盖静态/动图 WebP、静态 PNG / APNG、GIF 在「仅跳过」与「勾选复制其他文件原样保留」两种模式下的 PC 与 NAS 行为。
 
 ---
 
