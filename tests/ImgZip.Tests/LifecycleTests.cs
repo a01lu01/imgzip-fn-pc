@@ -831,6 +831,50 @@ static class LifecycleTests
             Check(Directory.Exists(staging), "Locked staging directory disappeared without being deleted");
             worker.Finish(task.JobId, "cancelled"); await run;
         });
+        await test("force close uses remote cancellation for NAS tasks and retains unknown records", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "force-nas-remote"));
+            await config.SaveAsync(new() { PcConcurrency = 1, Server = "nas.local", User = "nas", KeyPath = @"C:\key", NasHosts = ["nas.local"] });
+            var disk = new TaskStore(config.DirectoryPath);
+            var worker = new StoppableWorker { SuppressCancelFinish = true, TerminateSucceeds = true };
+            var coordinator = new TaskCoordinator(worker, disk);
+            var vm = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm.InitializeAsync();
+            await vm.SetSourcesAsync([@"\\nas.local\photos\remote.jpg"]);
+            var run = vm.StartAsync();
+            await Until(() => worker.Runs.Count == 1 && vm.CurrentTask is { State: "running" });
+            var task = vm.CurrentTask!;
+            // 模拟远端取消未确认终态（只回 cancelRequested，不结束 run）
+            var forceTask = vm.ForceCloseAsync();
+            await Task.Delay(120);
+            worker.Finish(task.JobId, "unknown");
+            var report = await forceTask;
+            await run;
+            Check(worker.Terminated.Count == 0, "NAS force close killed local tracker instead of running remote cancel");
+            Check(report.Unconfirmed == 1 && report.Terminated == 0 && !report.FullyStopped, "Unconfirmed NAS force close was reported as stopped");
+            Check(task.State == "unknown" && vm.HasUnfinishedTasks, "Unconfirmed NAS task lost its slot");
+            Check(File.Exists(Path.Combine(config.DirectoryPath, "tasks", task.JobId + ".json")), "Unconfirmed NAS task record was deleted");
+        });
+        await test("late ProcessStarted callback does not resurrect a deleted task record", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "late-pid-callback"));
+            await config.SaveAsync(new() { PcConcurrency = 1 });
+            var disk = new TaskStore(config.DirectoryPath);
+            var worker = new StoppableWorker();
+            var coordinator = new TaskCoordinator(worker, disk);
+            var vm = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm.InitializeAsync();
+            var run = await Start(vm, "late-pid");
+            await Until(() => worker.Runs.Count == 1 && vm.CurrentTask is { State: "running" });
+            var jobId = worker.Runs[0].JobId;
+            worker.Finish(jobId, "succeeded");
+            await run;
+            var taskDir = Path.Combine(config.DirectoryPath, "tasks");
+            Check(!Directory.EnumerateFiles(taskDir, "*.json").Any(), "Finished record was not deleted before late callback");
+            worker.EmitProcessStarted(jobId, 98765, DateTimeOffset.UtcNow);
+            await Task.Delay(100);
+            Check(!Directory.EnumerateFiles(taskDir, "*.json").Any(), "Late ProcessStarted resurrected a deleted task record");
+        });
     }
 
     private sealed class ControlledWorker : IWorkerClient
@@ -888,8 +932,10 @@ static class LifecycleTests
         /// <summary>最近一次终止请求携带的 PID；用于确认接管路径把记录里的 PID 传了下来。</summary>
         public List<int> TerminatedPids { get; } = [];
         public bool TerminateSucceeds { get; init; } = true;
+        public bool SuppressCancelFinish { get; init; }
         private readonly Dictionary<string, TaskCompletionSource<string>> results = new(StringComparer.Ordinal);
         public event Action<string, int, DateTimeOffset>? ProcessStarted;
+        public void EmitProcessStarted(string jobId, int pid, DateTimeOffset startedAt) => ProcessStarted?.Invoke(jobId, pid, startedAt);
         public void Finish(string id, string state) => results[id].TrySetResult(state);
         public Task<bool> TerminateAsync(string jobId, int processId, DateTimeOffset startedAt)
         {
@@ -902,7 +948,8 @@ static class LifecycleTests
             if (request.Operation == "cancel")
             {
                 emit(new() { JobId = request.JobId, Type = "cancelRequested" });
-                Finish(request.JobId, "cancelled"); return;
+                if (!SuppressCancelFinish) Finish(request.JobId, "cancelled");
+                return;
             }
             if (request.Operation == "inspect") { emit(new() { JobId = request.JobId, Type = "finished", State = "succeeded" }); return; }
             results[request.JobId] = new(TaskCreationOptions.RunContinuationsAsynchronously); Runs.Add(request);

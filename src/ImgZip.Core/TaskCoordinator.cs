@@ -30,18 +30,19 @@ public sealed class TaskCoordinator
 
     private void RememberProcess(string jobId, int pid, DateTimeOffset startedAt)
     {
-        taskIndex.TryGetValue(jobId, out var task);
-        if (task is null) return;
-        task.WorkerPid = pid; task.WorkerStartedAt = startedAt;
-        // launching 阶段就已经写好记录；这里补写一次 PID，让重启时能查到。
-        if (task.PersistedPhase is "launching" or "running")
-            _ = PersistProcessAsync(task);
-    }
-    private async Task PersistProcessAsync(CompressionTaskViewModel task)
-    {
-        try { await taskStore.SaveAsync(Record(task, task.PersistedPhase)); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        _ = UpdateTasksAsync(async () =>
+        {
+            if (!taskIndex.TryGetValue(jobId, out var task)) return;
+            if (task.TerminalConfirmed || task.Finalized) return;
+            task.WorkerPid = pid; task.WorkerStartedAt = startedAt;
+            // launching 阶段就已经写好记录；这里在 taskGate 内补写 PID，避免与终态删除交错导致记录复活。
+            if (task.PersistedPhase is "launching" or "running")
+            {
+                try { await taskStore.SaveAsync(Record(task, task.PersistedPhase)); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        });
     }
 
     /// <summary>默认派发器；单窗口时所有生命周期转换都在它上面串行执行。</summary>
@@ -546,15 +547,19 @@ public sealed class TaskCoordinator
                 continue;
             }
             terminated++;
-            cleanupErrors.AddRange(StagingCleaner.Clean(task.OutputPath, task.JobId));
+            if (task.EngineIndex == 0)
+                cleanupErrors.AddRange(StagingCleaner.Clean(task.OutputPath, task.JobId));
             await UpdateTasksAsync(async () =>
             {
                 task.QueueCancellation.Cancel();
-                task.Apply(new()
+                if (!task.TerminalConfirmed)
                 {
-                    JobId = task.JobId, Type = "finished", State = "cancelled",
-                    Message = "窗口关闭，任务已强制终止。"
-                });
+                    task.Apply(new()
+                    {
+                        JobId = task.JobId, Type = "finished", State = "cancelled",
+                        Message = "窗口关闭，任务已强制终止。"
+                    });
+                }
                 await FinalizeTaskAsync(task, remove: true);
                 MirrorTask(task);
             });
@@ -564,23 +569,28 @@ public sealed class TaskCoordinator
 
     /// <summary>
     /// 终止单个任务的执行层进程。测试替身没有实现 <see cref="IWorkerTracker"/> 时退化为优雅取消，
-    /// 保持既有单窗口行为不变。
+    /// 保持既有单窗口行为不变。NAS 任务运行在远端独立 setsid 会话，必须走远端取消确认而不能只杀本机 SSH。
     /// </summary>
     private async Task<bool> TerminateAsync(CompressionTaskViewModel task)
     {
+        if (task.TerminalConfirmed || !task.RunDispatched) return true;
+        if (task.EngineIndex == 1)
+        {
+            if (task.CanCancel) await CancelTaskAsync(task);
+            else if (task.IsUnknown) await InspectTaskAsync(task);
+            await Task.WhenAny(task.Execution ?? Task.CompletedTask, Task.Delay(TimeSpan.FromSeconds(10)));
+            return task.TerminalConfirmed;
+        }
         if (worker is not IWorkerTracker tracker)
         {
             // 没有终止能力：发取消标志并在限期内等任务自己收尾。
-            if (task.TerminalConfirmed) return true;
-            if (!task.RunDispatched) return true;
             await CancelTaskAsync(task);
-            var finished = await Task.WhenAny(
+            await Task.WhenAny(
                 task.Execution ?? Task.CompletedTask,
                 Task.Delay(TimeSpan.FromSeconds(10)));
             return task.TerminalConfirmed;
         }
-        var ok = await tracker.TerminateAsync(task.JobId, task.WorkerPid, task.WorkerStartedAt);
-        return ok;
+        return await tracker.TerminateAsync(task.JobId, task.WorkerPid, task.WorkerStartedAt);
     }
     public void Apply(WorkerEvent e) => _ = UpdateTasksAsync(async () =>
     {

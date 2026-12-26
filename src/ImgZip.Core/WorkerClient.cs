@@ -27,8 +27,8 @@ public sealed class WorkerClient(string shellPath, string scriptPath) : IWorkerC
         };
         foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath }) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new IOException("无法启动 PowerShell 执行层。");
-        // 只有真正的 run/inspect/cancel 才登记；probe 之类短命进程不需要被终止。
-        var tracked = request.Operation is "run" or "inspect" or "cancel";
+        // 只有真正的 run 才登记句柄与 PID；cancel/inspect/probe 均为短命控制进程，不得覆盖运行中任务的身份。
+        var tracked = request.Operation == "run";
         if (tracked)
         {
             running[request.JobId] = process;
@@ -74,7 +74,7 @@ public sealed class WorkerClient(string shellPath, string scriptPath) : IWorkerC
         }
         finally
         {
-            if (tracked) running.TryRemove(request.JobId, out _);
+            if (tracked) running.TryRemove(new KeyValuePair<string, Process>(request.JobId, process));
         }
     }
 
@@ -96,10 +96,9 @@ public sealed class WorkerClient(string shellPath, string scriptPath) : IWorkerC
             catch (InvalidOperationException) { return true; }
             catch (System.ComponentModel.Win32Exception) { return false; }
             catch (NotSupportedException) { return false; }
-            finally { try { tracked.Dispose(); } catch { } }
         }
-        // 没有句柄：只有记录了 PID 才能接管终止，且必须校验启动时刻以排除 PID 复用。
-        if (processId <= 0) return true;
+        // 没有句柄：未派发的排队任务在协调者层直接放行；走到这里仍无句柄且无有效 PID，无法确认已停止。
+        if (processId <= 0) return false;
         Process? adopted = null;
         try
         {

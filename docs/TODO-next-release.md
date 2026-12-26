@@ -18,19 +18,19 @@
 
 ## 二、代码审查项 — P0 高危（6 项）
 
-- [ ] **1. `cancel` / `inspect` 覆盖 `run` 进程句柄与 `WorkerPid`**
+- [x] **1. `cancel` / `inspect` 覆盖 `run` 进程句柄与 `WorkerPid`**
   - **位置**：`src/ImgZip.Core/WorkerClient.cs:31-39,77`
   - **问题**：`tracked` 包含 `"run" or "inspect" or "cancel"`。同一 `JobId` 发起 `cancel`/`inspect` 时会用短命控制进程顶掉 `running[jobId]` 中正在运行的 `run` 进程，并通过 `ProcessStarted` 改写 `task.WorkerPid` 与磁盘记录；退出后还会删掉 `running[jobId]`，导致关窗强杀或崩溃恢复误判任务已停、后台留下孤儿进程树。
   - **修复方向**：仅对 `request.Operation == "run"` 登记 `running` 并触发 `ProcessStarted`。
 
-- [ ] **2. 强制关闭对 NAS 任务与无 PID `unknown` 任务误判为已停止并删记录**
+- [x] **2. 强制关闭对 NAS 任务与无 PID `unknown` 任务误判为已停止并删记录**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:534-560`、`src/ImgZip.Core/WorkerClient.cs:102`
   - **问题**：
     - NAS 远端运行在独立 `setsid` 会话中，点 X 仅杀掉本机 `powershell.exe` / `ssh.exe` 即返回 `true`，随即写出 `cancelled`、删记录并释放名额，但远端仍在运行（违背 `docs/PROTOCOL.md` 约定）。
     - `WorkerClient.cs:102` 对 `processId <= 0` 直接返回 `true`，导致缺少 PID 的运行中或恢复任务在强关时被误当成已停止删除。
   - **修复方向**：NAS 任务强关应走远端 `cancel`（未确认停止则保留 `unknown` 与记录）；`RunDispatched && WorkerPid <= 0` 时返回 `false`（未确认）。
 
-- [ ] **3. `TaskCoordinator.RememberProcess` 绕过 `taskGate` 并发读写，存在字典竞态与终态记录复活风险**
+- [x] **3. `TaskCoordinator.RememberProcess` 绕过 `taskGate` 并发读写，存在字典竞态与终态记录复活风险**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:31-45`
   - **问题**：`RememberProcess` 在 `ExecuteAsync` 线程无锁读取非线程安全的 `taskIndex`，并 fire-and-forget 调用 `PersistProcessAsync`。若任务极快结束，`FinalizeTaskAsync` 刚删掉记录，滞后的 `PersistProcessAsync` 可能把 `launching` 记录重新写回磁盘导致下次重启任务复活；且 `Record()` 读 `task.Failures.ToArray()` 也有跨线程集合修改隐患。
   - **修复方向**：将 `RememberProcess` 切入 `UpdateTasksAsync`（`taskGate` 内）串行执行，写盘前二次校验 `!task.TerminalConfirmed && !task.Finalized`。
@@ -56,7 +56,7 @@
 
 ## 三、代码审查项 — P1 中危（11 项）
 
-- [ ] **7. `WorkerClient.TerminateAsync` 跨线程提前 `Dispose()` 正在被 `ExecuteAsync` 使用的 `Process`**
+- [x] **7. `WorkerClient.TerminateAsync` 跨线程提前 `Dispose()` 正在被 `ExecuteAsync` 使用的 `Process`**
   - **位置**：`src/ImgZip.Core/WorkerClient.cs:29,88-99`
   - **问题**：`ExecuteAsync` 使用 `using var process` 并在退出后读取 `WaitForExitAsync` / `ExitCode`，而 `TerminateAsync` 第 99 行 `finally` 把同一 `tracked` 实例提前 `Dispose()`，存在跨线程 `ObjectDisposedException` 竞态。
   - **修复方向**：`tracked` 由 `ExecuteAsync` 的 `using` 独占释放，`TerminateAsync` 仅释放自建的 `adopted`。

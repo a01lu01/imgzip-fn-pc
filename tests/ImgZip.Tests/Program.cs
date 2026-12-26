@@ -538,6 +538,33 @@ await Test("client detects malformed and interrupted worker streams", async () =
     try { await broken.ExecuteAsync(Request([]), e => receivedFinal |= e.Type == "finished"); } catch (InvalidDataException) { rejected = true; }
     Check(rejected && !receivedFinal, "Success delivered before the entire stream was validated");
 });
+await Test("cancel and inspect do not overwrite tracked run process", async () =>
+{
+    var source = await Folder("track-run-only", "slow.jpg");
+    var request = Request([source]);
+    var tracker = new WorkerClient(shell, Path.Combine(root, "worker", "imgzip-worker.ps1"));
+    var startedEvents = new List<(string JobId, int Pid, DateTimeOffset StartedAt)>();
+    tracker.ProcessStarted += (jobId, pid, at) => startedEvents.Add((jobId, pid, at));
+    var manifestReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var run = tracker.ExecuteAsync(request, e => { if (e.Type == "manifest") manifestReady.TrySetResult(); });
+    await manifestReady.Task.WaitAsync(TimeSpan.FromSeconds(30));
+    await Task.Delay(300);
+    await tracker.ExecuteAsync(request with { Operation = "inspect" }, _ => { });
+    Check(startedEvents.Count == 1, $"Control operation overwrote tracked process: count={startedEvents.Count}");
+    var terminated = await tracker.TerminateAsync(request.JobId, startedEvents[0].Pid, startedEvents[0].StartedAt);
+    Check(terminated, "Tracked run process could not be terminated after inspect");
+    var runFaulted = false;
+    try { await run.WaitAsync(TimeSpan.FromSeconds(15)); }
+    catch (ObjectDisposedException) { throw; }
+    catch (Exception) { runFaulted = true; }
+    Check(runFaulted || run.IsCompleted, "Run did not settle after termination");
+});
+await Test("worker client refuses unconfirmed termination without a process id", async () =>
+{
+    var tracker = new WorkerClient(shell, Path.Combine(root, "worker", "imgzip-worker.ps1"));
+    var stopped = await tracker.TerminateAsync(Guid.NewGuid().ToString("N"), 0, default);
+    Check(!stopped, "TerminateAsync treated missing PID as confirmed stopped");
+});
 Console.WriteLine($"\n{checks} checks passed. No visual or interactive browser/Windows validation performed.");
 Console.WriteLine("Evidence: " + scratch);
 
