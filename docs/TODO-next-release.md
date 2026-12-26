@@ -1,8 +1,8 @@
 # 下一版本统一修复待办清单
 
-记录日期：2026-12-03
-基线版本：`0.5.0`（`8a2129c`，`build/test.ps1` 74 组 C# + 5 组 NAS Bash 通过）
-当前状态：**本清单只归档待办，暂未修改任何代码。**
+记录日期：2026-12-03（2026-12-26 合并第二轮代码审查）
+基线版本：`0.5.0`（`ff611a1`，`build/test.ps1` 74 组 C# + 5 组 NAS Bash 通过）
+当前状态：已制定 6 批修复与提交计划，按批次推进。
 
 ---
 
@@ -16,7 +16,7 @@
 
 ---
 
-## 二、代码审查项 — P0 高危（4 项）
+## 二、代码审查项 — P0 高危（6 项）
 
 - [ ] **1. `cancel` / `inspect` 覆盖 `run` 进程句柄与 `WorkerPid`**
   - **位置**：`src/ImgZip.Core/WorkerClient.cs:31-39,77`
@@ -42,60 +42,115 @@
     - 若重启只有 1 条已死亡（`interrupted`）记录，先被挂上 `CurrentTask` 后再被清理移出；因 `CurrentTask` 具有粘性，冷启动唯一窗口会永久锁定为只读，甚至后续无参双击图标也会触发 `RevealAll` 而无法开出新草稿。
   - **修复方向**：按 `docs/FEATURES-one-task-per-window.md` 补齐多条恢复任务的展示或按任务开窗机制；已确认死亡并自动清理的 `interrupted` 记录改为窗口 `InfoBar` 提示，不占死 `CurrentTask`。
 
+- [ ] **5. PC「复制其他文件」遇到 `ReadOnly`（只读）属性文件 100% 复制失败（已实测复现）**
+  - **位置**：`worker/imgzip-worker.ps1:310-314`
+  - **问题**：`[IO.File]::Copy` 会把源文件的 `ReadOnly` 属性一并复制给临时文件，紧接着调用 `SetLastWriteTimeUtc` 必抛 `UnauthorizedAccessException`（Access is denied），导致任务降级为 `partial` / `failed`。
+  - **修复方向**：Copy 后先将临时文件设为 `Normal` 属性，完成时间写回与 `Move` 后再恢复 `$basicAttributes`。
+
+- [ ] **6. 强制关闭产生「进程未能确认停止 / 暂存目录无法删除」告警时窗口立即关闭，用户看不到提示**
+  - **位置**：`src/ImgZip.App/MainWindow.xaml.cs:289-292`、`src/ImgZip.Core/MainViewModel.Tasks.cs:73-86`
+  - **问题**：`MainViewModel.ForceCloseAsync()` 将未确认停止与清理失败写入 `Message`，但 `Window_Closing` 丢弃了返回值并直接 `Close()` 销毁窗口。
+  - **修复方向**：检查返回的 `ForceCloseReport`，在 `!report.FullyStopped || report.CleanupErrors.Count > 0` 时先弹窗或停留窗口展示提示后再由用户确认关闭。
+
 ---
 
-## 三、代码审查项 — P1 中危（5 项）
+## 三、代码审查项 — P1 中危（11 项）
 
-- [ ] **5. `WorkerClient.TerminateAsync` 跨线程提前 `Dispose()` 正在被 `ExecuteAsync` 使用的 `Process`**
+- [ ] **7. `WorkerClient.TerminateAsync` 跨线程提前 `Dispose()` 正在被 `ExecuteAsync` 使用的 `Process`**
   - **位置**：`src/ImgZip.Core/WorkerClient.cs:29,88-99`
   - **问题**：`ExecuteAsync` 使用 `using var process` 并在退出后读取 `WaitForExitAsync` / `ExitCode`，而 `TerminateAsync` 第 99 行 `finally` 把同一 `tracked` 实例提前 `Dispose()`，存在跨线程 `ObjectDisposedException` 竞态。
   - **修复方向**：`tracked` 由 `ExecuteAsync` 的 `using` 独占释放，`TerminateAsync` 仅释放自建的 `adopted`。
 
-- [ ] **6. NAS worker 未 `wait` 回收子进程且远端任务目录永不清理**
+- [ ] **8. NAS worker 未 `wait` 回收子进程且远端任务目录永不清理**
   - **位置**：`worker/nas-worker.sh:33,360-382`
   - **问题**：后台 `run_one &` 结束后主循环只用 `kill -0 "$pid"` 判断存活而不调用 `wait "$pid"`；僵尸进程（`Z`）对 `kill -0` 仍返回 0，有导致主循环卡死或 `cancelled()` 等满 5 秒误报 `unknown` 的风险。另外远端 `$HOME/.cache/imgzip/jobs/<jobId>` 从未清理。
   - **修复方向**：显式 `wait` 收割后台子进程，并为远端已完成/过期 `jobs/` 目录补充清理策略。
 
-- [ ] **7. 多窗口配置覆盖两处隐患**
+- [ ] **9. 多窗口配置覆盖两处隐患**
   - **位置**：`src/ImgZip.Core/MainViewModel.cs:206-215,356-358`
   - **问题**：
     - 每个新窗口 `InitializeAsync()` 都重读磁盘并无条件调用 `Coordinator.AdoptConfig(Config)`，可能回滚前一个窗口更新的内存配置或覆盖临时主题。
     - `SaveConnectionAsync` 合并权威配置时只保留了 `Theme` 和 `CopySkippedFiles`，漏保留 `LastEngine`，保存连接设置或导入旧配置时会把最新的 `LastEngine` 覆盖掉。
   - **修复方向**：后续窗口优先沿用协调者已加载配置（或仅首次初始化采纳磁盘配置）；`SaveConnectionAsync` 一并保留 `LastEngine`。
 
-- [ ] **8. 多窗口 `Report()` 永远发给首个窗口（`Default`）**
+- [ ] **10. 多窗口 `Report()` 永远发给首个窗口（`Default`）**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:120,307,333`
   - **问题**：在窗口 B 提交重复来源时，`TryFocusDuplicate` 调用 `Report(...)` 把提示发给了窗口 A，窗口 B 无任何反馈；任意窗口启动任务成功后的 `Report("")` 也会误清窗口 A 正显示的错误提示。
   - **修复方向**：`Report` 增加目标 `Attachment? owner` 参数，按发起窗口路由。
 
-- [ ] **9. 高级设置「并行线程」输入框被无条件覆写，实为无效控件**
+- [ ] **11. 高级设置「并行线程」输入框被无条件覆写，实为无效控件**
   - **位置**：`src/ImgZip.App/MainWindow.xaml:65`、`src/ImgZip.Core/TaskCoordinator.cs:363-366`
   - **问题**：修改高级设置中的「并行线程」既不切 `custom` 预设，任务拿到名额时 `WaitForSlotAsync` 还会直接把 `Options.Threads` 覆写为 `cores / activePc`（PC）或 `EffectiveNasConcurrency`（NAS）。
   - **修复方向**：移除该控件（性能并发已统一收敛至「设置」对话框），或明确改为对单个 PC 任务的线程上限生效。
 
+- [ ] **12. NAS 任务取消时 `cleanup_stage` 漏清所有并行子任务的 `.imgzip-<jobId>-*` 暂存目录**
+  - **位置**：`worker/nas-worker.sh:25-27,37-46,380`
+  - **问题**：并发池中各 `run_one` 子 shell 创建各自的 `$output/.imgzip-$JOB_ID-$index`，父 shell 的 `$stage` 在并发循环期间一直为空，取消进入 `cancelled()` 时无法清理任何被中断子任务的暂存目录。
+  - **修复方向**：在 `cancelled()` 中清理 `"$output"/.imgzip-"$JOB_ID"-*`。
+
+- [ ] **13. PC 失败详情正则漏掉 `.*`，把 `caesiumclt` 具体错误原因全部截断**
+  - **位置**：`worker/imgzip-worker.ps1:429`
+  - **问题**：正则 `'(?m)^\[(?:Error|Skipped)\]\s+' + [regex]::Escape($src) + '\s+->'` 未匹配 `->` 之后的内容，导致 `$Matches[0]` 在 `->` 处截断，失败详情丢失具体原因。
+  - **修复方向**：正则末尾补上 `.*$`。
+
+- [ ] **14. PC 批次 `finally` 清理 `$stage` 失败会穿透中断整个任务，甚至把全成功任务报成 `failed`**
+  - **位置**：`worker/imgzip-worker.ps1:449`
+  - **问题**：`finally` 中的 `Remove-Item -LiteralPath $stage -Recurse -Force` 未捕获异常；若临时目录被杀毒软件或索引服务短暂占用，异常会打断剩余批次并落入顶层 `catch`，可能将全成功的任务标为 `failed`。
+  - **修复方向**：短重试 + 捕获异常仅写 stderr 诊断，不覆盖任务终态。
+
+- [ ] **15. NAS `copy_file` 缺少落盘重名自动编号，且并行 `run_one` 创建大小写冲突子目录存在竞态**
+  - **位置**：`worker/nas-worker.sh:227-239,326-334`
+  - **问题**：`copy_file` 直接执行 `ln -- "$temporary" "$target"`，若目标名已被动态编号占用会直接失败；并行 `run_one` 并发 `case_match` + `mkdir -p` 处理仅大小写不同的子目录时，可能在 Linux 分区同时建出两个目录，影响 Windows SMB 访问。
+  - **修复方向**：`copy_file` 增加落盘重名自动编号兜底；子目录创建串行化或在进入并发池前预建。
+
+- [ ] **16. NAS Samba 配置解析对 `path=/vol1/...`（无空格）及行首尾空白/`\r` 敏感**
+  - **位置**：`worker/nas-worker.sh:74`
+  - **问题**：`awk` 匹配条件 `tolower($0)==tolower(sec)` 与 `tolower($1)=="path"` 在等号前无空格、节名带缩进或行尾含空白/`\r` 时会解析失败或拼出带尾随空格的路径。
+  - **修复方向**：解析前去除 `\r` 与首尾空白，并按 `=` 切分键名匹配 `path`。
+
+- [ ] **17. 打开 NAS 输出目录同步调 `Directory.Exists`，共享离线/休眠时会冻结所有窗口 UI**
+  - **位置**：`src/ImgZip.App/MainWindow.xaml.cs:251-261`（另见 `src/ImgZip.Core/MainViewModel.cs:176-180` 每次 `NotifyDerived` 同步查 `DriveInfo.DriveType`）
+  - **问题**：`OpenFolder` 在 UI 线程同步检查 UNC 路径，共享不可达时 SMB 超时会卡死整个 WinUI 进程；映射盘属性每次属性通知重复同步查询也易带来阻塞。
+  - **修复方向**：路径可达性检测移至后台线程（`Task.Run`），并缓存映射盘网络属性。
+
 ---
 
-## 四、代码审查项 — P2 低危（4 项）
+## 四、代码审查项 — P2 低危（7 项）
 
-- [ ] **10. `ResumeTaskAsync` 仍将 `ResultSummary` 设为 `"排队等待执行"`**
+- [ ] **18. `ResumeTaskAsync` 仍将 `ResultSummary` 设为 `"排队等待执行"`**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:320`
   - **问题**：任务恢复跑起来后，卡片会同时显示「正在压缩…」与「排队等待执行」（复现问题 1b 文案矛盾）。
   - **修复方向**：改为空串 `""`。
 
-- [ ] **11. `ClearSources()` 未清空 `fallbackNotice`**
+- [ ] **19. `ClearSources()` 未清空 `fallbackNotice`**
   - **位置**：`src/ImgZip.Core/MainViewModel.cs:252-257`
   - **问题**：清空来源后，空草稿的引擎栏仍残留上一次「来源在本机，已临时切到 PC（记住的偏好是 NAS）」提示。
   - **修复方向**：在 `ClearSources()` 中清空 `fallbackNotice` 并触发属性变更通知。
 
-- [ ] **12. `WindowReveal` P/Invoke 回调委托显式持久化**
+- [ ] **20. `WindowReveal` P/Invoke 回调委托显式持久化**
   - **位置**：`src/ImgZip.App/WindowReveal.cs:46-52`
   - **问题**：`SetWindowSubclass` / `RemoveWindowSubclass` 直接传方法组 `Proc`；虽然静态方法组通常有编译器缓存，显式字段持有可彻底保证非托管函数指针地址一致。
   - **修复方向**：提取为 `private static readonly SubclassProc SubclassDelegate = Proc;`。
 
-- [ ] **13. 边界加固小项**
+- [ ] **21. 边界加固小项**
   - `src/ImgZip.App/App.xaml.cs:155`：关闭最后一个窗口调用 `Exit()` 前未调 `broker?.Dispose()`。
   - `src/ImgZip.Core/TaskCoordinator.cs:165-180`：`UpdateTasksAsync` 应处理 `Dispatch`（如 `DispatcherQueue.TryEnqueue` 返回 `false`）在关窗临界时序下回调不执行导致 `TaskCompletionSource` 挂起的隐患。
   - `worker/imgzip-worker.ps1:263-291`：评估组批时每 150ms 轮询 `$Stage` 搬移产物与引擎执行 `--keep-dates` 写回文件时间的并发时序窗口。
+
+- [ ] **22. 非首实例管道转发超时未捕获导致未处理崩溃；超 64 KB 多选路径静默丢弃**
+  - **位置**：`src/ImgZip.App/App.xaml.cs:44-48`、`src/ImgZip.App/InstanceBroker.cs:44`
+  - **问题**：`try { await broker.SendAsync(paths); } finally { Exit(); }` 缺少 `catch`，首实例卡死或正在退出时二实例超时会在 `async void OnLaunched` 触发未处理异常；`ListenAsync` 对超过 65536 字符的多选路径静默丢弃。
+  - **修复方向**：转发时捕获超时与 IO 异常并温和退出或提示；评估提高或分块传输管道消息上限。
+
+- [ ] **23. 失败 / 取消 / 部分失败任务关窗后永不从协调者内存移除，且 `QueueCancellation` 未 `Dispose`**
+  - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:466-467`、`src/ImgZip.Core/CompressionTaskViewModel.cs:36`
+  - **问题**：`FinalizeTaskAsync` 仅移除 `succeeded` / `dryRun` / `emptyResult`，其余终态任务在对应窗口关闭后仍一直留在 `Coordinator.Tasks` 与 `taskIndex` 中，直至应用退出。
+  - **修复方向**：对应窗口关闭且任务已终态确认时从协调者移除，并在收尾时释放 `QueueCancellation`。
+
+- [ ] **24. 输入校验与陈旧代码杂项**
+  - `src/ImgZip.Core/MainViewModel.cs:229-238`：选源阶段未拦截驱动器根目录（如 `D:\`）与不存在的路径；清空高级设置 `NumberBox` 时 `AdvancedSummary` 会渲染出 `NaN`。
+  - `src/ImgZip.App/app.manifest:3`：`assemblyIdentity version` 仍为 `0.2.0.0`。
+  - `src/ImgZip.App/MainWindow.xaml.cs:24`：残留未使用的 `GetDpiForWindow` P/Invoke 声明。
 
 ---
 
@@ -104,3 +159,20 @@
 1. 每项修复按 [TESTING.md](TESTING.md) 配套自动化检查与变异验证（记得修改/还原后刷新文件时间戳以防 MSBuild 跳过编译）。
 2. 全量通过 `pwsh -NoProfile -File build/test.ps1` 及相应脚本/实机测试。
 3. 所有改动完成并执行 `git commit` 后，再运行 `build/windows.ps1` 构建安装包（确保安装包版本戳指向最新提交）。
+
+---
+
+## 六、分批修复与提交计划
+
+按风险与模块内聚拆成 6 个独立可验证、可回滚的批次，每批单独测试、变异验证并独立提交：
+
+| 批次 | 内容与对应编号 | 主要涉及文件 |
+| --- | --- | --- |
+| **Batch 1** | P0 执行层追踪、强关安全与持久化串行（#1、#2、#3、#7） | `src/ImgZip.Core/WorkerClient.cs`、`src/ImgZip.Core/TaskCoordinator.cs`、`tests/ImgZip.Tests/` |
+| **Batch 2** | P0+P1 PC Worker 复制只读文件、错误正则与暂存清理（#5、#13、#14、#21 中 PC 轮询评估） | `worker/imgzip-worker.ps1`、`tests/ImgZip.Tests/Program.cs` |
+| **Batch 3** | P1 NAS Worker 僵尸收割、取消清理、复制编号与 Samba 解析（#8、#12、#15、#16） | `worker/nas-worker.sh`、`tests/nas-worker-*.sh` |
+| **Batch 4** | 核心功能：自动跳过动图 — 方案 B（GIF 忽略 + WebP/APNG 零依赖头检测 + 复制联动 + UI/文档同步） | `worker/imgzip-worker.ps1`、`worker/nas-worker.sh`、`src/ImgZip.App/MainWindow.xaml.cs`、`src/ImgZip.Core/MainViewModel.cs`、`README.md`、`docs/PROTOCOL.md`、`tests/` |
+| **Batch 5** | P0+P1+P2 重启恢复、强关告警、多窗口配置/提示路由与内存释放（#4、#6、#9、#10、#18、#19、#21 中 `TryEnqueue`、#23） | `src/ImgZip.Core/TaskCoordinator.cs`、`src/ImgZip.Core/MainViewModel.cs`、`src/ImgZip.Core/CompressionTaskViewModel.cs`、`src/ImgZip.App/MainWindow.xaml.cs`、`tests/` |
+| **Batch 6** | P1+P2 UI 清理、异步打开目录、单实例加固与收尾杂项（#11、#17、#20、#21 中 `broker.Dispose`、#22、#24） | `src/ImgZip.App/MainWindow.xaml(.cs)`、`src/ImgZip.App/App.xaml.cs`、`src/ImgZip.App/WindowReveal.cs`、`src/ImgZip.App/InstanceBroker.cs`、`src/ImgZip.App/app.manifest`、`src/ImgZip.Core/MainViewModel.cs` |
+
+**执行顺序与收尾**：每批修复完成即更新本清单勾选并单独 `git commit`；全部 6 批完成后跑全量 `build/test.ps1`、确认 Release 构建（含 XAML 编译）通过，并按需执行 `build/windows.ps1` 打包验证。
