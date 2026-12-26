@@ -79,3 +79,69 @@ run_worker "$copy_only" false true false 00000000000000000000000000000014
 grep -q '"state":"succeeded"' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000014/out.events"
 
 echo 'PASS nas-worker copy other files'
+
+# 验证 resolve 解析无空格 path=、缩进节名、CRLF 与尾随空白
+smb_conf="$tmp/smb.conf"
+printf '  [Photos]  \r\n   path=/vol1/photo   \r\n' > "$smb_conf"
+share_b64=$(printf '%s' 'photos' | base64 | tr -d '\r\n')
+resolve_out=$(HOME="$tmp/home" MODE=resolve JOB_ID=00000000000000000000000000000015 SHARE_B64="$share_b64" IMGZIP_SMB_CONF="$smb_conf" bash "$worker")
+expected_path64=$(printf '%s' '/vol1/photo' | base64 | tr -d '\r\n')
+echo "$resolve_out" | grep -q "\"path64\":\"$expected_path64\"" || { echo "FAIL resolve failed: $resolve_out" >&2; exit 1; }
+echo 'PASS nas-worker resolve handles CRLF and compact path='
+
+# 验证多并发下大小写不同子目录（Sub/a.jpg 与 sub/b.jpg）全部成功产出
+mixed_case="$tmp/mixed-case"
+mkdir -p "$mixed_case/Sub" "$mixed_case/sub"
+printf 'a' > "$mixed_case/Sub/a.jpg"
+printf 'b' > "$mixed_case/sub/b.jpg"
+mixed_b64=$(printf '%s' "$mixed_case" | base64 | tr -d '\r\n')
+mixed_job="$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000016"
+mkdir -p "$mixed_job"
+HOME="$tmp/home" MODE=execute JOB_ID=00000000000000000000000000000016 SOURCES_B64="$mixed_b64" FORMAT=keep QUALITY=90 \
+  RESIZE=none PIXELS=0 MAX_SIZE=0 THREADS=2 LOSSLESS=false NO_UPSCALE=true RECURSE=true \
+  COPY_SKIPPED=false DRY_RUN=false bash "$worker" >"$mixed_job/out.events" 2>"$mixed_job/err.log"
+grep -q '"state":"succeeded"' "$mixed_job/out.events" || { echo "FAIL mixed-case run failed" >&2; cat "$mixed_job/out.events" >&2; exit 1; }
+[ "$(find "${mixed_case}_compressed" -type f | wc -l)" -eq 2 ] || { echo 'FAIL mixed-case output count != 2' >&2; exit 1; }
+echo 'PASS nas-worker parallel mixed-case subdirectories'
+
+# 验证 copy_file 落盘遇到同名目标冲突时自动编号不覆盖，以及 cleanup_old_jobs 只清理超出最近 20 个且带 done 的目录
+func_dump="$tmp/funcs.sh"
+awk '
+  /^(encode|case_match|resolve_output_dir|copy_file|cleanup_old_jobs|event)\(\) \{/ { f=1 }
+  f { print }
+  f && /^\}$/ { f=0 }
+' "$worker" > "$func_dump"
+JOB_ID=00000000000000000000000000000017 \
+TMP_DIR="$tmp" \
+FUNC_DUMP="$func_dump" \
+bash -c '
+  set -euo pipefail
+  source "$FUNC_DUMP"
+  output="$TMP_DIR/copy-collision-out"
+  job_root="$TMP_DIR/cleanup-jobs"
+  job_dir="$job_root/current"
+  mkdir -p "$output" "$job_dir"
+  printf "old" > "$output/note.txt"
+  printf "new" > "$TMP_DIR/src-note.txt"
+  total=0 completed=0 succeeded=0 failed=0 skipped=0 before=0 after=0
+  copy_total=1 copy_completed=0 copied=0 copy_failed=0 copied_bytes=0 dry=false
+  copy_files=("$TMP_DIR/src-note.txt")
+  planned_copies=("./note.txt")
+  copy_file 0 >/dev/null
+  [ -f "$output/note.txt" ] && [ -f "$output/note_2.txt" ] || { echo "FAIL copy_file did not auto-number collision" >&2; exit 1; }
+  [ "$(cat "$output/note.txt")" = "old" ] && [ "$(cat "$output/note_2.txt")" = "new" ] || { echo "FAIL copy_file overwrote existing file" >&2; exit 1; }
+  # 验证 cleanup_old_jobs 只删超出最近 20 个且带 done 的目录，保留未决目录
+  for i in $(seq -w 1 22); do
+    d="$job_root/done-$i"
+    mkdir -p "$d"
+    : > "$d/done"
+    touch -d "2020-01-01 00:00:$i" "$d"
+  done
+  mkdir -p "$job_root/active-no-done"
+  cleanup_old_jobs
+  [ -d "$job_root/active-no-done" ] || { echo "FAIL cleanup_old_jobs removed active job without done" >&2; exit 1; }
+  [ -d "$job_dir" ] || { echo "FAIL cleanup_old_jobs removed current job" >&2; exit 1; }
+  remaining_done=$(find "$job_root" -maxdepth 2 -name done | wc -l)
+  [ "$remaining_done" -eq 20 ] || { echo "FAIL cleanup_old_jobs kept $remaining_done done jobs instead of 20" >&2; exit 1; }
+'
+echo 'PASS nas-worker copy collision numbering and cleanup_old_jobs'

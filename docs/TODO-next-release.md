@@ -61,7 +61,7 @@
   - **问题**：`ExecuteAsync` 使用 `using var process` 并在退出后读取 `WaitForExitAsync` / `ExitCode`，而 `TerminateAsync` 第 99 行 `finally` 把同一 `tracked` 实例提前 `Dispose()`，存在跨线程 `ObjectDisposedException` 竞态。
   - **修复方向**：`tracked` 由 `ExecuteAsync` 的 `using` 独占释放，`TerminateAsync` 仅释放自建的 `adopted`。
 
-- [ ] **8. NAS worker 未 `wait` 回收子进程且远端任务目录永不清理**
+- [x] **8. NAS worker 未 `wait` 回收子进程且远端任务目录永不清理**
   - **位置**：`worker/nas-worker.sh:33,360-382`
   - **问题**：后台 `run_one &` 结束后主循环只用 `kill -0 "$pid"` 判断存活而不调用 `wait "$pid"`；僵尸进程（`Z`）对 `kill -0` 仍返回 0，有导致主循环卡死或 `cancelled()` 等满 5 秒误报 `unknown` 的风险。另外远端 `$HOME/.cache/imgzip/jobs/<jobId>` 从未清理。
   - **修复方向**：显式 `wait` 收割后台子进程，并为远端已完成/过期 `jobs/` 目录补充清理策略。
@@ -83,7 +83,7 @@
   - **问题**：修改高级设置中的「并行线程」既不切 `custom` 预设，任务拿到名额时 `WaitForSlotAsync` 还会直接把 `Options.Threads` 覆写为 `cores / activePc`（PC）或 `EffectiveNasConcurrency`（NAS）。
   - **修复方向**：移除该控件（性能并发已统一收敛至「设置」对话框），或明确改为对单个 PC 任务的线程上限生效。
 
-- [ ] **12. NAS 任务取消时 `cleanup_stage` 漏清所有并行子任务的 `.imgzip-<jobId>-*` 暂存目录**
+- [x] **12. NAS 任务取消时 `cleanup_stage` 漏清所有并行子任务的 `.imgzip-<jobId>-*` 暂存目录**
   - **位置**：`worker/nas-worker.sh:25-27,37-46,380`
   - **问题**：并发池中各 `run_one` 子 shell 创建各自的 `$output/.imgzip-$JOB_ID-$index`，父 shell 的 `$stage` 在并发循环期间一直为空，取消进入 `cancelled()` 时无法清理任何被中断子任务的暂存目录。
   - **修复方向**：在 `cancelled()` 中清理 `"$output"/.imgzip-"$JOB_ID"-*`。
@@ -98,12 +98,12 @@
   - **问题**：`finally` 中的 `Remove-Item -LiteralPath $stage -Recurse -Force` 未捕获异常；若临时目录被杀毒软件或索引服务短暂占用，异常会打断剩余批次并落入顶层 `catch`，可能将全成功的任务标为 `failed`。
   - **修复方向**：短重试 + 捕获异常仅写 stderr 诊断，不覆盖任务终态。
 
-- [ ] **15. NAS `copy_file` 缺少落盘重名自动编号，且并行 `run_one` 创建大小写冲突子目录存在竞态**
+- [x] **15. NAS `copy_file` 缺少落盘重名自动编号，且并行 `run_one` 创建大小写冲突子目录存在竞态**
   - **位置**：`worker/nas-worker.sh:227-239,326-334`
   - **问题**：`copy_file` 直接执行 `ln -- "$temporary" "$target"`，若目标名已被动态编号占用会直接失败；并行 `run_one` 并发 `case_match` + `mkdir -p` 处理仅大小写不同的子目录时，可能在 Linux 分区同时建出两个目录，影响 Windows SMB 访问。
   - **修复方向**：`copy_file` 增加落盘重名自动编号兜底；子目录创建串行化或在进入并发池前预建。
 
-- [ ] **16. NAS Samba 配置解析对 `path=/vol1/...`（无空格）及行首尾空白/`\r` 敏感**
+- [x] **16. NAS Samba 配置解析对 `path=/vol1/...`（无空格）及行首尾空白/`\r` 敏感**
   - **位置**：`worker/nas-worker.sh:74`
   - **问题**：`awk` 匹配条件 `tolower($0)==tolower(sec)` 与 `tolower($1)=="path"` 在等号前无空格、节名带缩进或行尾含空白/`\r` 时会解析失败或拼出带尾随空格的路径。
   - **修复方向**：解析前去除 `\r` 与首尾空白，并按 `=` 切分键名匹配 `path`。

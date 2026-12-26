@@ -25,12 +25,44 @@ terminal() {
 cleanup_stage() {
   if [ -n "$stage" ] && [[ "$stage" == "$output"/.imgzip-* ]]; then rm -rf -- "$stage"; fi
 }
+cleanup_all_stages() {
+  # 并发池中每个子 shell 的 $stage 彼此独立；取消时必须按 jobId 通配清理全部半成品目录。
+  if [ -n "$output" ] && [ -d "$output" ]; then rm -rf -- "$output"/.imgzip-"$JOB_ID"-* 2>/dev/null || true; fi
+}
+cleanup_old_jobs() {
+  # 只清理已确认完成（存在 done 标记）且超出最近 20 个的历史目录，绝不触碰运行中或未决目录。
+  local keep=20 count=0 dir
+  local done_dirs=()
+  for dir in "$job_root"/*; do
+    [ -d "$dir" ] || continue
+    [ "$dir" != "$job_dir" ] || continue
+    [ -f "$dir/done" ] || continue
+    done_dirs+=("$dir")
+  done
+  [ "${#done_dirs[@]}" -gt "$keep" ] || return 0
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    count=$((count + 1))
+    if [ "$count" -gt "$keep" ]; then rm -rf -- "$dir" 2>/dev/null || true; fi
+  done < <(ls -1dt -- "${done_dirs[@]}" 2>/dev/null || true)
+}
+pid_running() {
+  local pid="$1" stat_line state
+  if [ -r "/proc/$pid/stat" ]; then
+    stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
+    state=$(printf '%s' "$stat_line" | awk '{sub(/^.*\)[ ]*/,""); print $1}')
+    if [ -z "$state" ] || [ "$state" = Z ] || [ "$state" = X ]; then return 1; fi
+    return 0
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
 group_has_children() {
-  local list pid group
-  list=$(ps -eo pid=,pgid=) || return 0
-  while read -r pid group; do
-    # The snapshot's short-lived ps process has exited before this liveness check.
-    if [ "$group" = "$$" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then return 0; fi
+  local list pid group state
+  list=$(ps -eo pid=,pgid=,stat=) || return 0
+  while read -r pid group state; do
+    # 跳过僵尸进程（Z*），避免已退出的子进程阻塞取消确认。
+    if [[ "${state:-}" == Z* ]]; then continue; fi
+    if [ "$group" = "$$" ] && [ "$pid" != "$$" ] && pid_running "$pid"; then return 0; fi
   done <<< "$list"
   return 1
 }
@@ -38,7 +70,7 @@ cancelled() {
   trap '' TERM INT
   # A child may ignore TERM. Do not acknowledge until the task group has drained.
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    if ! group_has_children; then cleanup_stage; terminal cancelled 'NAS task cancellation confirmed'; exit 0; fi
+    if ! group_has_children; then cleanup_all_stages; terminal cancelled 'NAS task cancellation confirmed'; exit 0; fi
     sleep 0.5
   done
   printf '%s\n' 'Task descendants have not confirmed termination' >&2
@@ -71,7 +103,26 @@ case "$MODE" in
     exit 0;;
   resolve)
     share=$(decode "$SHARE_B64")
-    share_path=$(awk -v sec="[$share]" 'tolower($0)==tolower(sec){f=1;next} f&&/^\[/{exit} f&&tolower($1)=="path"{sub(/^[^=]*=[ ]*/,"");print;exit}' /etc/samba/users/*.share.conf /etc/samba/smb.conf /etc/samba/smb.custom.conf 2>/dev/null || true)
+    smb_confs=()
+    if [ -n "${IMGZIP_SMB_CONF:-}" ]; then
+      smb_confs=("$IMGZIP_SMB_CONF")
+    else
+      smb_confs=(/etc/samba/users/*.share.conf /etc/samba/smb.conf /etc/samba/smb.custom.conf)
+    fi
+    share_path=$(awk -v sec="[$share]" '
+      {
+        sub(/\r$/, "")
+        gsub(/^[ \t]+|[ \t]+$/, "")
+      }
+      tolower($0)==tolower(sec) { f=1; next }
+      f && /^\[/ { f=0; next }
+      f && tolower($0) ~ /^path[ \t]*=/ {
+        sub(/^[^=]*=[ \t]*/, "")
+        gsub(/[ \t]+$/, "")
+        print
+        exit
+      }
+    ' "${smb_confs[@]}" 2>/dev/null || true)
     if [ -z "$share_path" ]; then share_path=$(testparm -s --parameter-name=path --section-name="$share" 2>/dev/null | head -n 1 || true); fi
     if [ -z "$share_path" ] || [[ "$share_path" != /* ]]; then event error failed '' 'Cannot resolve Samba share path'; exit 0; fi
     event resolved ready "$share_path"; exit 0;;
@@ -102,6 +153,7 @@ case "$MODE" in
     command -v setsid >/dev/null 2>&1 || { terminal failed 'setsid is required for verifiable NAS cancellation'; exit 0; }
     mkdir -p -- "$job_root" || exit 1
     mkdir -- "$job_dir" || { terminal failed 'Task ID already exists'; exit 0; }
+    cleanup_old_jobs
     for variable in JOB_ID SOURCES_B64 FORMAT QUALITY RESIZE PIXELS MAX_SIZE THREADS LOSSLESS NO_UPSCALE RECURSE COPY_SKIPPED DRY_RUN; do declare -p "$variable" >> "$job_dir/request.sh"; done
     printf '%s' "$SCRIPT_B64" | base64 -d > "$job_dir/runner.sh" || exit 1
     : > "$job_dir/events.jsonl"
@@ -214,17 +266,39 @@ while ! mkdir -- "$output" 2>/dev/null; do
   output="${source_root%/}_compressed_$suffix"; suffix=$((suffix + 1))
 done
 event manifest ready
+resolve_output_dir() {
+  local relative_dir="$1" destination="$output" remaining component matched
+  if [ "$relative_dir" != . ] && [ -n "$relative_dir" ]; then
+    remaining="$relative_dir"
+    while [ -n "$remaining" ]; do
+      component="${remaining%%/*}"
+      if [ "$remaining" = "$component" ]; then remaining=''; else remaining="${remaining#*/}"; fi
+      matched=$(case_match "$destination/$component" || true)
+      if [ -n "$matched" ]; then destination="$matched"; else destination="$destination/$component"; fi
+      if ! mkdir -p -- "$destination"; then return 1; fi
+    done
+  fi
+  printf '%s' "$destination"
+}
 copy_file() {
   local index="$1"
   local file="${copy_files[$index]}" relative="${planned_copies[$index]}"
-  local relative_dir destination leaf target temporary size
-  relative_dir=$(dirname -- "$relative"); destination="$output"
-  if [ "$relative_dir" != . ]; then destination="$output/$relative_dir"; fi
-  if ! mkdir -p -- "$destination"; then
+  local relative_dir destination leaf stem extension target temporary size serial
+  relative_dir=$(dirname -- "$relative")
+  if ! destination=$(resolve_output_dir "$relative_dir"); then
     copy_failed=$((copy_failed + 1)); copy_completed=$((copy_completed + 1))
     event copy failed "$file" 'Cannot create copy destination' "$index" 0 0; return
   fi
-  leaf=$(basename -- "$relative"); target="$destination/$leaf"
+  leaf=$(basename -- "$relative")
+  if [[ "$leaf" == *.* ]] && [[ "$leaf" != .* || "$leaf" == *.*.* ]]; then
+    stem="${leaf%.*}"; extension=".${leaf##*.}"
+  else
+    stem="$leaf"; extension=''
+  fi
+  target="$destination/$leaf"; serial=2
+  while case_match "$target" >/dev/null; do
+    target="$destination/${stem}_$serial$extension"; serial=$((serial + 1))
+  done
   temporary="$destination/.imgzip-copy-$JOB_ID-$index.tmp"
   rm -f -- "$temporary"
   size=$(stat -c%s -- "$file" 2>/dev/null || printf 0)
@@ -321,18 +395,9 @@ run_one() {
     printf 'failed|%s|0|caesium exit=%s; %s\n' "$size_before" "$rc" "$(tail -c 800 "$log" | tr '\n' ' ')" > "$result"; return
   fi
   relative="${planned[$index]}"; relative_dir=$(dirname -- "$relative")
-  destination="$output"; directory_ok=true
-  if [ "$relative_dir" != . ]; then
-    remaining="$relative_dir"
-    while [ -n "$remaining" ]; do
-      component="${remaining%%/*}"
-      if [ "$remaining" = "$component" ]; then remaining=''; else remaining="${remaining#*/}"; fi
-      matched=$(case_match "$destination/$component" || true)
-      if [ -n "$matched" ]; then destination="$matched"; else destination="$destination/$component"; fi
-      if ! mkdir -p -- "$destination"; then directory_ok=false; break; fi
-    done
+  if ! destination=$(resolve_output_dir "$relative_dir"); then
+    printf 'failed|%s|0|Cannot create target subdirectory\n' "$size_before" > "$result"; return
   fi
-  if [ "$directory_ok" != true ]; then printf 'failed|%s|0|Cannot create target subdirectory\n' "$size_before" > "$result"; return; fi
   leaf=$(basename -- "$relative"); target="$destination/$leaf"; serial=2
   while case_match "$target" >/dev/null; do target="$destination/${leaf%.*}_$serial.${leaf##*.}"; serial=$((serial + 1)); done
   size_after=$(stat -c%s -- "${generated[0]}" 2>/dev/null || printf 0)
@@ -341,6 +406,10 @@ run_one() {
   else printf 'failed|0|0|Cannot safely publish output\n' > "$result"; fi
 }
 
+# 在启动并发池前串行预建全部目标子目录，避免仅大小写不同的路径竞态建出两个目录。
+for _rel in "${planned[@]}"; do
+  resolve_output_dir "$(dirname -- "$_rel")" >/dev/null || true
+done
 declare -A job_of_pid=()
 running=0; next=0
 while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
@@ -363,7 +432,8 @@ while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
   done
   sleep 0.05
   for pid in "${!job_of_pid[@]}"; do
-    kill -0 "$pid" 2>/dev/null && continue
+    pid_running "$pid" && continue
+    wait "$pid" 2>/dev/null || true
     index="${job_of_pid[$pid]}"; unset 'job_of_pid[$pid]'
     running=$((running - 1))
     result="$job_dir/result-$index"
