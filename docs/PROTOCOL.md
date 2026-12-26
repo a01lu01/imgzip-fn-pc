@@ -26,7 +26,7 @@ NAS 字符串在内部事件中用 `path64/output64/message64` 编码，PowerShe
 
 NAS 任务启动到独立 setsid 会话，SSH 连接只读取任务日志。取消校验远端 `/proc` 启动时间和会话 ID，不因 PID 重用误杀其他任务；没有确认日志则返回 unknown。PC 取消通过用户数据目录中的任务取消标志，由运行进程终止自己的引擎子进程树并确认退出。
 
-当 `copySkippedFiles=true` 且来源是单个文件夹时，普通非图片文件会在图片压缩后复制。PC 与 NAS 均跳过符号链接/重解析点，不复制空目录；递归模式保留相对目录结构。文件内容和时间/基础属性通过临时文件完成后原子发布，复制失败进入同一任务的失败详情并影响 `partial/failed` 状态。
+当 `copySkippedFiles=true` 且来源是单个文件夹时，普通非图片文件以及自动跳过的动图（全部 `.gif`、带 `VP8X` + `ANIM` 标志的 `.webp`、`IDAT` 前含 `acTL` 块的 APNG）会在图片压缩后原样复制。PC 与 NAS 均跳过符号链接/重解析点，不复制空目录；递归模式保留相对目录结构。文件内容和时间/基础属性通过临时文件完成后原子发布，复制失败进入同一任务的失败详情并影响 `partial/failed` 状态。
 
 NAS worker 在创建输出目录后记录 `requested / nas_cores / effective / cap`，每次启动子任务前记录当前并发数与 `MemAvailable`。低于 1.5 GB 时最多新增 1 个，低于 3 GB 时最多新增 2 个；引擎通过 `nice -n 10` 启动，避免压缩满载时 SSH/SMB 失去响应。
 

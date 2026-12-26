@@ -165,7 +165,7 @@ public sealed partial class MainWindow : Window
     private async void Files_Click(object sender, RoutedEventArgs e) => await Safe(async () =>
     {
         var picker = new FileOpenPicker(); InitializePicker(picker);
-        foreach (var extension in new[] { ".jpg", ".jpeg", ".png", ".webp", ".gif" }) picker.FileTypeFilter.Add(extension);
+        foreach (var extension in new[] { ".jpg", ".jpeg", ".png", ".webp" }) picker.FileTypeFilter.Add(extension);
         var files = await picker.PickMultipleFilesAsync();
         if (files.Count > 0) await ViewModel.SetSourcesAsync(files.Select(file => file.Path));
     });

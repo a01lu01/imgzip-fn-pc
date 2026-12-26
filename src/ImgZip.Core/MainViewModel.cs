@@ -19,7 +19,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string state = "empty";
     [ObservableProperty] private string message = "";
     [ObservableProperty] private string sourceTitle = "将图片或文件夹拖到这里";
-    [ObservableProperty] private string sourcePath = "支持 JPG、PNG、WebP、GIF";
+    [ObservableProperty] private string sourcePath = "支持 JPG、PNG、WebP（自动跳过动图）";
     [ObservableProperty] private string sourceSummary = "添加来源后开始";
     [ObservableProperty] private string outputPath = "选择来源后自动生成";
     [ObservableProperty] private string openOutputPath = "";
@@ -252,7 +252,7 @@ public partial class MainViewModel : ObservableObject
     public void ClearSources()
     {
         if (!CanEdit) return;
-        sources = []; FolderSource = false; State = "empty"; SourceTitle = "将图片或文件夹拖到这里"; SourcePath = "支持 JPG、PNG、WebP、GIF";
+        sources = []; FolderSource = false; State = "empty"; SourceTitle = "将图片或文件夹拖到这里"; SourcePath = "支持 JPG、PNG、WebP（自动跳过动图）";
         SourceSummary = "添加来源后开始"; OutputPath = "选择来源后自动生成"; Message = ""; NotifyDerived();
     }
     private WorkerRequest Request(string operation, string? engine = null) => new()

@@ -2,7 +2,7 @@
 
 记录日期：2026-11-12
 
-状态：问题 1、2、3 均已修复并实机验证；问题 4 已确定方案 B，待实施。
+状态：问题 1、2、3、4 均已修复（问题 4 见 Batch 4 实施记录）。
 
 来源：用户实机使用 0.5.0 安装版时提交的截图与描述。
 
@@ -14,7 +14,7 @@
 | 2 | 任务**完成**后上方信息消失（问题 1 只修了一半） | ✅ 已修复（草稿区常驻，承办任务后只读） |
 | 3a | 无空白草稿时二次启动新开空窗口 | ✅ 已修复（改为叫回已有窗口） |
 | 3b | 多窗口时点任务栏图标无法呼出窗口 | ✅ 已修复（激活任一窗口即整组还原；见该节的「能做到什么」） |
-| 4 | GIF 动图会被压缩成静态图 | 📋 方案已确定（方案 B，待实施） |
+| 4 | GIF 动图会被压缩成静态图 | ✅ 已修复（方案 B：自动跳过 GIF 与动图 WebP/APNG） |
 
 ---
 
@@ -705,7 +705,7 @@ public static RecallAction Decide(int windowCount, bool hasBlankDraft) =>
 ## 问题 4：GIF 动图会被压缩成静态图
 
 记录日期：2026-12-02
-状态：方案已确定（2026-12-02 确认采纳方案 B，待实施，暂未修改代码）。
+状态：✅ 已修复（2026-12-26 按方案 B 实施并完成自动化与变异验证）。
 
 ### 现象
 
@@ -753,6 +753,13 @@ PC 端（PowerShell / .NET）与 NAS 端（纯 Bash + coreutils）均可在**不
    - 执行层：`worker/imgzip-worker.ps1` 与 `worker/nas-worker.sh` 移除 `.gif` 压缩清单项，新增 `.webp` / `.png` 零依赖动图头检测（读头失败时保守回退，不中断枚举）。
    - UI 与文档：`src/ImgZip.App/MainWindow.xaml.cs`、`src/ImgZip.Core/MainViewModel.cs`、`README.md`、`docs/PROTOCOL.md`。
    - 测试与变异验证：`tests/ImgZip.Tests` 与 `tests/nas-worker-copy.sh` 覆盖静态/动图 WebP、静态 PNG / APNG、GIF 在「仅跳过」与「勾选复制其他文件原样保留」两种模式下的 PC 与 NAS 行为。
+
+### 实施记录（2026-12-26）
+
+- PC 端（`worker/imgzip-worker.ps1`）：新增 `Test-AnimatedImage`（零外部依赖文件头判定），从压缩扩展名列表中移除 `.gif`，识别为动图的 `.webp` / `.png` 及全部 `.gif` 均计入 `skipped`，单文件夹开启 `copySkippedFiles` 时原样复制。
+- NAS 端（`worker/nas-worker.sh`）：新增 POSIX/coreutils（`od`/`awk`/`dd`）实现的 `is_animated_webp` 与 `is_animated_png`，`include_file` 与 PC 端逻辑完全对等。
+- UI 与文档：文件选择器移除 `.gif`，提示文案改为「支持 JPG、PNG、WebP（自动跳过动图）」，同步更新 `README.md` 与 `docs/PROTOCOL.md`。
+- 测试：`tests/ImgZip.Tests/Program.cs` 与 `tests/nas-worker-copy.sh` 均已覆盖 5 种二进制头夹具（GIF89a、Animated/Static WebP、APNG/Static PNG）在跳过与原样复制两种模式下的行为。
 
 ---
 

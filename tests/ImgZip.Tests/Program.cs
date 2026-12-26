@@ -469,6 +469,68 @@ await Test("real PowerShell worker: preserves full error detail after arrow in f
     var failed = events.Single(e => e.Type == "file" && e.State == "failed");
     Check(failed.Message.Contains("-> Decoder failure fixture", StringComparison.Ordinal), $"Error reason after arrow was truncated: '{failed.Message}'");
 });
+byte[] MakeWebpFixture(byte vp8xFlags)
+{
+    var bytes = new byte[30];
+    System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(bytes, 0);
+    BitConverter.GetBytes(22u).CopyTo(bytes, 4);
+    System.Text.Encoding.ASCII.GetBytes("WEBP").CopyTo(bytes, 8);
+    System.Text.Encoding.ASCII.GetBytes("VP8X").CopyTo(bytes, 12);
+    BitConverter.GetBytes(10u).CopyTo(bytes, 16);
+    bytes[20] = vp8xFlags;
+    return bytes;
+}
+byte[] MakePngChunk(string type, byte[] data)
+{
+    var chunk = new byte[8 + data.Length + 4];
+    var len = (uint)data.Length;
+    chunk[0] = (byte)(len >> 24); chunk[1] = (byte)(len >> 16); chunk[2] = (byte)(len >> 8); chunk[3] = (byte)len;
+    System.Text.Encoding.ASCII.GetBytes(type).CopyTo(chunk, 4);
+    data.CopyTo(chunk, 8);
+    return chunk;
+}
+byte[] MakePngFixture(bool animated)
+{
+    byte[] sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    var chunks = new List<byte[]> { sig, MakePngChunk("IHDR", new byte[13]) };
+    if (animated) chunks.Add(MakePngChunk("acTL", new byte[8]));
+    chunks.Add(MakePngChunk("IDAT", [1, 2, 3, 4]));
+    chunks.Add(MakePngChunk("IEND", []));
+    return chunks.SelectMany(c => c).ToArray();
+}
+async Task<string> MakeAnimatedFixtureFolder(string name)
+{
+    var dir = Path.Combine(scratch, name);
+    Directory.CreateDirectory(dir);
+    await File.WriteAllBytesAsync(Path.Combine(dir, "anim.gif"), System.Text.Encoding.ASCII.GetBytes("GIF89a0123456789012345"));
+    await File.WriteAllBytesAsync(Path.Combine(dir, "anim.webp"), MakeWebpFixture(0x02));
+    await File.WriteAllBytesAsync(Path.Combine(dir, "static.webp"), MakeWebpFixture(0x00));
+    await File.WriteAllBytesAsync(Path.Combine(dir, "anim.png"), MakePngFixture(true));
+    await File.WriteAllBytesAsync(Path.Combine(dir, "static.png"), MakePngFixture(false));
+    return dir;
+}
+await Test("real PowerShell worker: skips GIF, animated WebP, and APNG while compressing static images", async () =>
+{
+    var source = await MakeAnimatedFixtureFolder("anim-skip");
+    var events = await Execute(Request([source], new() { Format = "keep", CopySkippedFiles = false }));
+    var last = events.Last();
+    Check(last.State == "succeeded" && last.Total == 2 && last.Succeeded == 2 && last.Skipped == 3, Wire.Encode(last));
+    var names = Directory.GetFiles(last.Output).Select(Path.GetFileName).Order().ToArray();
+    Check(names.SequenceEqual(["static.png", "static.webp"]), $"Unexpected outputs: {string.Join(",", names)}");
+});
+await Test("real PowerShell worker: copies skipped animated images verbatim when CopySkippedFiles is enabled", async () =>
+{
+    var source = await MakeAnimatedFixtureFolder("anim-copy");
+    var events = await Execute(Request([source], new() { Format = "keep", CopySkippedFiles = true }));
+    var last = events.Last();
+    Check(last.State == "succeeded" && last.Total == 2 && last.Succeeded == 2 && last.CopyTotal == 3 && last.Copied == 3, Wire.Encode(last));
+    foreach (var anim in new[] { "anim.gif", "anim.webp", "anim.png" })
+    {
+        var srcBytes = await File.ReadAllBytesAsync(Path.Combine(source, anim));
+        var dstBytes = await File.ReadAllBytesAsync(Path.Combine(last.Output, anim));
+        Check(srcBytes.SequenceEqual(dstBytes), $"Animated image was altered instead of copied verbatim: {anim}");
+    }
+});
 await Test("real worker: Unicode, spaces, special characters and same-format handling", async () =>
 {
     var special = OperatingSystem.IsWindows() ? "旅途 ' $ & 한글.jpg" : "旅途 ' \" $ & 한글.jpg";

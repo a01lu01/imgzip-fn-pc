@@ -204,6 +204,50 @@ function Select-LocalSources {
     }
     return ,$sources
 }
+function Test-AnimatedImage {
+    param([string]$Path, [string]$Extension)
+    # 读头异常时保守回退为非动图，不中断整个清单扫描。
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($Extension -eq '.webp') {
+            $header = New-Object byte[] 21
+            $read = 0
+            while ($read -lt 21) {
+                $n = $stream.Read($header, $read, 21 - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt 21) { return $false }
+            if ($header[0] -ne 0x52 -or $header[1] -ne 0x49 -or $header[2] -ne 0x46 -or $header[3] -ne 0x46) { return $false }
+            if ($header[8] -ne 0x57 -or $header[9] -ne 0x45 -or $header[10] -ne 0x42 -or $header[11] -ne 0x50) { return $false }
+            if ($header[12] -ne 0x56 -or $header[13] -ne 0x50 -or $header[14] -ne 0x38 -or $header[15] -ne 0x58) { return $false }
+            return ($header[20] -band 0x02) -ne 0
+        }
+        if ($Extension -eq '.png') {
+            $sig = New-Object byte[] 8
+            if ($stream.Read($sig, 0, 8) -ne 8) { return $false }
+            if ($sig[0] -ne 0x89 -or $sig[1] -ne 0x50 -or $sig[2] -ne 0x4E -or $sig[3] -ne 0x47 -or
+                $sig[4] -ne 0x0D -or $sig[5] -ne 0x0A -or $sig[6] -ne 0x1A -or $sig[7] -ne 0x0A) { return $false }
+            $chunkHeader = New-Object byte[] 8
+            for ($i = 0; $i -lt 256; $i++) {
+                if ($stream.Read($chunkHeader, 0, 8) -ne 8) { return $false }
+                $len = ([int64]$chunkHeader[0] -shl 24) -bor ([int64]$chunkHeader[1] -shl 16) -bor ([int64]$chunkHeader[2] -shl 8) -bor [int64]$chunkHeader[3]
+                $type = [Text.Encoding]::ASCII.GetString($chunkHeader, 4, 4)
+                if ($type -eq 'acTL') { return $true }
+                if ($type -eq 'IDAT' -or $type -eq 'IEND') { return $false }
+                $skip = $len + 4
+                if ($skip -lt 0 -or $stream.Position + $skip -gt $stream.Length) { return $false }
+                $null = $stream.Seek($skip, [IO.SeekOrigin]::Current)
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
 function Read-Manifest {
     param([string[]]$Sources)
     $files = New-Object 'System.Collections.Generic.List[object]'
@@ -221,11 +265,18 @@ function Read-Manifest {
             foreach ($child in Get-ChildItem -LiteralPath $path -Force) {
                 if (-not $child.PSIsContainer -or $request.options.recurse) { $pending.Push($child.FullName) }
             }
-        } elseif ($item.Extension.ToLowerInvariant() -in @('.jpg','.jpeg','.png','.webp','.gif')) {
-            $files.Add(@{path=$item.FullName;size=[long]$item.Length})
         } else {
-            $script:skippedCount++
-            if ($copySkipped) { $copyFiles.Add(@{path=$item.FullName;size=[long]$item.Length}) }
+            $ext = $item.Extension.ToLowerInvariant()
+            $isSupportedStatic = $ext -in @('.jpg','.jpeg','.png','.webp')
+            if ($isSupportedStatic -and $ext -in @('.png','.webp') -and (Test-AnimatedImage $item.FullName $ext)) {
+                $isSupportedStatic = $false
+            }
+            if ($isSupportedStatic) {
+                $files.Add(@{path=$item.FullName;size=[long]$item.Length})
+            } else {
+                $script:skippedCount++
+                if ($copySkipped) { $copyFiles.Add(@{path=$item.FullName;size=[long]$item.Length}) }
+            }
         }
     }
     return @{

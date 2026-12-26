@@ -200,12 +200,83 @@ if [ "${#sources[@]}" -gt 1 ]; then
 fi
 files=()
 copy_files=()
+is_animated_webp() {
+  local file="$1"
+  command -v od >/dev/null 2>&1 || return 1
+  od -An -tx1 -N 21 -v -- "$file" 2>/dev/null | awk '
+    { for (i=1; i<=NF; i++) b[++n] = tolower($i) }
+    END {
+      if (n < 21) exit 1
+      if (b[1] b[2] b[3] b[4] != "52494646") exit 1
+      if (b[9] b[10] b[11] b[12] != "57454250") exit 1
+      if (b[13] b[14] b[15] b[16] != "56503858") exit 1
+      if (b[21] ~ /^[0-9a-f][2367abef]$/) exit 0
+      exit 1
+    }
+  '
+}
+is_animated_png() {
+  local file="$1" out rc offset chunks header_info len_type kind len
+  command -v od >/dev/null 2>&1 || return 1
+  out=$(od -An -tx1 -N 65536 -v -- "$file" 2>/dev/null | awk '
+    function hd(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+    function hb(s) { return hd(substr(s, 1, 1)) * 16 + hd(substr(s, 2, 1)) }
+    { for (i=1; i<=NF; i++) b[++n] = tolower($i) }
+    END {
+      if (n < 8) exit 1
+      if (b[1] b[2] b[3] b[4] b[5] b[6] b[7] b[8] != "89504e470d0a1a0a") exit 1
+      pos = 8; chunks = 0
+      while (chunks < 256) {
+        if (pos + 8 > n) {
+          if (n == 65536) { printf "%d %d\n", pos, chunks; exit 2 }
+          exit 1
+        }
+        len = (((hb(b[pos+1]) * 256 + hb(b[pos+2])) * 256 + hb(b[pos+3])) * 256 + hb(b[pos+4]))
+        t = b[pos+5] b[pos+6] b[pos+7] b[pos+8]
+        if (t == "6163544c") exit 0
+        if (t == "49444154" || t == "49454e44") exit 1
+        pos = pos + 12 + len
+        chunks++
+      }
+      exit 1
+    }
+  ')
+  rc=$?
+  if [ "$rc" -eq 0 ]; then return 0; fi
+  if [ "$rc" -ne 2 ]; then return 1; fi
+  read -r offset chunks <<< "$out"
+  while [ "$chunks" -lt 256 ]; do
+    header_info=$(dd if="$file" bs=1 skip="$offset" count=8 2>/dev/null | od -An -tx1 -v 2>/dev/null | awk '
+      function hd(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+      function hb(s) { return hd(substr(s, 1, 1)) * 16 + hd(substr(s, 2, 1)) }
+      { for (i=1; i<=NF; i++) b[++n] = tolower($i) }
+      END {
+        if (n < 8) exit 1
+        len = (((hb(b[1]) * 256 + hb(b[2])) * 256 + hb(b[3])) * 256 + hb(b[4]))
+        t = b[5] b[6] b[7] b[8]
+        printf "%s %d\n", t, len
+      }
+    ') || return 1
+    read -r kind len <<< "$header_info"
+    if [ "$kind" = "6163544c" ]; then return 0; fi
+    if [ "$kind" = "49444154" ] || [ "$kind" = "49454e44" ]; then return 1; fi
+    offset=$((offset + 12 + len))
+    chunks=$((chunks + 1))
+  done
+  return 1
+}
 include_file() {
   local file="$1" lower
   lower=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
   if [ -L "$file" ]; then skipped=$((skipped + 1)); return; fi
   case "$lower" in
-    *.jpg|*.jpeg|*.png|*.webp|*.gif) files+=("$file");;
+    *.jpg|*.jpeg) files+=("$file");;
+    *.png)
+      if is_animated_png "$file"; then skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
+      else files+=("$file"); fi;;
+    *.webp)
+      if is_animated_webp "$file"; then skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
+      else files+=("$file"); fi;;
     *) skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file");;
   esac
 }

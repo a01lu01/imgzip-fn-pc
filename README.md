@@ -2,7 +2,7 @@
 
 Windows 上的图片批量压缩工具，双引擎：**本机 PC** 与 **fnOS / 类 Linux NAS（SSH 远程）**。右键即可压缩整个文件夹或单张图片，压缩任务默认跑在任务来源所在的一侧。
 
-底层压缩内核为 [caesium-clt](https://github.com/Lymphatus/caesium-clt)（libcaesium，支持 JPEG/PNG/WebP/GIF）。界面为 WinUI 3 + C#（.NET 10），随安装包自带 PC 引擎与运行依赖。
+底层压缩内核为 [caesium-clt](https://github.com/Lymphatus/caesium-clt)（libcaesium，支持 JPEG/PNG/WebP；自动跳过 GIF 与 WebP/APNG 动图，勾选「复制其他文件」时原样保留）。界面为 WinUI 3 + C#（.NET 10），随安装包自带 PC 引擎与运行依赖。
 
 当前源码版本 **0.5.0**：一个窗口只做一件事。每个窗口承载一个压缩任务，任务结束后草稿区仍在上半屏（只读），可以回看这次压的是什么、用什么参数、输出到哪，看完自行关窗；想再压一批就再开一个窗口。窗口按 32px 级联排布，关闭某个窗口只结束它自己的任务，其他窗口继续。任务卡片刻画自己在等什么（NAS 串行 / PC 已达并发上限 / 前面还有排队者）。新增「默认引擎」设置（自动推断 / 固定本机 PC / 记住上次切换），并在回落时说明原因。崩溃残留的半成品暂存目录与任务目录会在启动时按归属清理。
 

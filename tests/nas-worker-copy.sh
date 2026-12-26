@@ -145,3 +145,31 @@ bash -c '
   [ "$remaining_done" -eq 20 ] || { echo "FAIL cleanup_old_jobs kept $remaining_done done jobs instead of 20" >&2; exit 1; }
 '
 echo 'PASS nas-worker copy collision numbering and cleanup_old_jobs'
+
+# 验证自动跳过动图（GIF / Animated WebP / APNG），静态图正常压缩，开启复制时动图原样保留
+make_anim_folder() {
+  local dir=$1
+  mkdir -p "$dir"
+  printf 'GIF89a0123456789012345' > "$dir/anim.gif"
+  printf 'RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$dir/anim.webp"
+  printf 'RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$dir/static.webp"
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08acTL\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04IDAT\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00IEND\x00\x00\x00\x00' > "$dir/anim.png"
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04IDAT\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00IEND\x00\x00\x00\x00' > "$dir/static.png"
+}
+
+anim_skip="$tmp/anim-skip"
+make_anim_folder "$anim_skip"
+run_worker "$anim_skip" false false false 00000000000000000000000000000018
+grep -q '"total":2' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000018/out.events" || { echo 'FAIL nas anim skip total!=2' >&2; cat "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000018/out.events" >&2; exit 1; }
+grep -q '"skipped":3' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000018/out.events" || { echo 'FAIL nas anim skip skipped!=3' >&2; exit 1; }
+[ -f "${anim_skip}_compressed/static.webp" ] && [ -f "${anim_skip}_compressed/static.png" ] || { echo 'FAIL nas static images missing' >&2; exit 1; }
+[ ! -e "${anim_skip}_compressed/anim.gif" ] && [ ! -e "${anim_skip}_compressed/anim.webp" ] && [ ! -e "${anim_skip}_compressed/anim.png" ] || { echo 'FAIL nas animated image was compressed' >&2; exit 1; }
+
+anim_copy="$tmp/anim-copy"
+make_anim_folder "$anim_copy"
+run_worker "$anim_copy" false true false 00000000000000000000000000000019
+grep -q '"copyTotal":3' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000019/out.events" || { echo 'FAIL nas anim copy copyTotal!=3' >&2; cat "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000019/out.events" >&2; exit 1; }
+for f in anim.gif anim.webp anim.png; do
+  cmp -s "$anim_copy/$f" "${anim_copy}_compressed/$f" || { echo "FAIL nas animated image altered: $f" >&2; exit 1; }
+done
+echo 'PASS nas-worker animated image skip and copy'
