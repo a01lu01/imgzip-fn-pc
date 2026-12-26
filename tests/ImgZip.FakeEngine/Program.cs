@@ -69,7 +69,12 @@ foreach (var source in inputs)
     var name = Path.GetFileName(source);
     if (!File.Exists(source)) { Console.Error.WriteLine($"Missing source: {source}"); errors++; continue; }
     if (name.StartsWith("slow", StringComparison.Ordinal)) await Task.Delay(TimeSpan.FromSeconds(20));
-    if (name.StartsWith("fail", StringComparison.Ordinal)) { Console.Error.WriteLine($"Decoder failure fixture: {source}"); errors++; continue; }
+    if (name.StartsWith("fail", StringComparison.Ordinal))
+    {
+        Console.Error.WriteLine($"Decoder failure fixture: {source}");
+        if (verbose >= 3) Console.WriteLine($"[Error] {source} -> Decoder failure fixture");
+        errors++; continue;
+    }
     if (name.StartsWith("empty", StringComparison.Ordinal)) { Console.Error.WriteLine($"Empty output fixture: {source}"); errors++; continue; }
     var extension = Path.GetExtension(source).TrimStart('.').ToLowerInvariant();
     if (format is not null)

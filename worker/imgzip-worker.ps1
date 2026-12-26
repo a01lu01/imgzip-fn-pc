@@ -261,6 +261,8 @@ function Move-BatchOutputs {
     # 组批运行时把 stage 中已写完的产物搬到最终位置并逐张上报；文件被独占打开说明仍在写入，跳过本轮。
     param($Stage, $BatchIndexes, $Files, $Output, $Emitted, $Counts)
     foreach ($item in @(Get-ChildItem -LiteralPath $Stage -File -Recurse -ErrorAction SilentlyContinue)) {
+        # 跳过刚创建的 0 字节占位文件；保持逐张轮询搬移以维持实时进度反馈。
+        if ($item.Length -le 0) { continue }
         $stream = $null
         try { $stream = [IO.File]::Open($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
         catch { continue }
@@ -308,10 +310,12 @@ function Copy-SkippedFiles {
         try {
             $sourceItem = Get-Item -LiteralPath $sourcePath -Force
             [IO.File]::Copy($sourcePath, $temporary, $false)
+            # 先清掉从只读源文件继承的 ReadOnly 属性，避免 SetLastWriteTimeUtc 抛 Access denied。
+            [IO.File]::SetAttributes($temporary, [IO.FileAttributes]::Normal)
             [IO.File]::SetLastWriteTimeUtc($temporary, $sourceItem.LastWriteTimeUtc)
             $basicAttributes = $sourceItem.Attributes -band ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System -bor [IO.FileAttributes]::Archive)
-            [IO.File]::SetAttributes($temporary, $basicAttributes)
             [IO.File]::Move($temporary, $target)
+            if ($basicAttributes -ne 0) { [IO.File]::SetAttributes($target, $basicAttributes) }
             $Counts.copied++; $Counts.copyCompleted++; $Counts.copiedBytes += [long]$sourceItem.Length
             $event = $Counts.Clone(); $event.type = 'copy'; $event.state = 'copied'; $event.path = $sourcePath
             Emit $event
@@ -426,7 +430,7 @@ function Run-Local {
                     if ($emitted.Contains([int]$bi)) { continue }
                     $src = [string]$files[$bi].path
                     $failure = '引擎未生成输出'
-                    if ($text -match ('(?m)^\[(?:Error|Skipped)\]\s+' + [regex]::Escape($src) + '\s+->')) { $failure = $Matches[0].Trim() }
+                    if ($text -match ('(?m)^\[(?:Error|Skipped)\]\s+' + [regex]::Escape($src) + '\s+->[^\r\n]*')) { $failure = $Matches[0].Trim() }
                     elseif ($process.ExitCode -ne 0) { $failure = "caesium exit=$($process.ExitCode): $text" }
                     if ($failure.Length -gt 2000) { $failure = $failure.Substring(0, 2000) }
                     $counts.failed++; $counts.completed++
@@ -446,7 +450,17 @@ function Run-Local {
                 if (-not $process.HasExited) { Stop-Engine $process }
                 $process.Dispose()
             }
-            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+            if (Test-Path -LiteralPath $stage) {
+                for ($cleanAttempt = 0; $cleanAttempt -lt 3; $cleanAttempt++) {
+                    try {
+                        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
+                        break
+                    } catch {
+                        if ($cleanAttempt -eq 2) { [Console]::Error.WriteLine("Cannot remove staging directory '$stage': $($_.Exception.Message)") }
+                        else { Start-Sleep -Milliseconds 100 }
+                    }
+                }
+            }
         }
         if ($wasCancelled) { break }
     }

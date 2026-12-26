@@ -437,6 +437,38 @@ await Test("real PowerShell worker: copy failure makes a partial archive", async
     Check(File.GetLastWriteTimeUtc(Path.Combine(last.Output, "open.raw")) == expectedTime, "Copied timestamp was not preserved");
     Check(events.Any(e => e.Type == "copy" && e.State == "failed" && e.Path.EndsWith("locked.raw")), "Copy failure event missing");
 });
+await Test("real PowerShell worker: copies ReadOnly skipped files and preserves timestamp and attribute", async () =>
+{
+    if (!OperatingSystem.IsWindows()) return;
+    var source = await Folder("copy-readonly", "note.txt");
+    var notePath = Path.Combine(source, "note.txt");
+    var expectedTime = new DateTime(2021, 5, 6, 7, 8, 9, DateTimeKind.Utc);
+    File.SetLastWriteTimeUtc(notePath, expectedTime);
+    File.SetAttributes(notePath, FileAttributes.ReadOnly);
+    string? targetPath = null;
+    try
+    {
+        var events = await Execute(Request([source], new() { CopySkippedFiles = true }));
+        var last = events.Last();
+        Check(last.State == "succeeded" && last.CopyTotal == 1 && last.Copied == 1 && last.CopyFailed == 0, Wire.Encode(last));
+        targetPath = Path.Combine(last.Output, "note.txt");
+        Check(File.Exists(targetPath), "ReadOnly skipped file was not copied");
+        Check(File.GetLastWriteTimeUtc(targetPath) == expectedTime, "ReadOnly copied timestamp was not preserved");
+        Check((File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0, "ReadOnly attribute was not preserved on target");
+    }
+    finally
+    {
+        if (File.Exists(notePath)) File.SetAttributes(notePath, FileAttributes.Normal);
+        if (targetPath is not null && File.Exists(targetPath)) File.SetAttributes(targetPath, FileAttributes.Normal);
+    }
+});
+await Test("real PowerShell worker: preserves full error detail after arrow in failure events", async () =>
+{
+    var source = await Folder("error-detail", "fail.jpg");
+    var events = await Execute(Request([source]));
+    var failed = events.Single(e => e.Type == "file" && e.State == "failed");
+    Check(failed.Message.Contains("-> Decoder failure fixture", StringComparison.Ordinal), $"Error reason after arrow was truncated: '{failed.Message}'");
+});
 await Test("real worker: Unicode, spaces, special characters and same-format handling", async () =>
 {
     var special = OperatingSystem.IsWindows() ? "旅途 ' $ & 한글.jpg" : "旅途 ' \" $ & 한글.jpg";

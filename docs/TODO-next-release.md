@@ -42,7 +42,7 @@
     - 若重启只有 1 条已死亡（`interrupted`）记录，先被挂上 `CurrentTask` 后再被清理移出；因 `CurrentTask` 具有粘性，冷启动唯一窗口会永久锁定为只读，甚至后续无参双击图标也会触发 `RevealAll` 而无法开出新草稿。
   - **修复方向**：按 `docs/FEATURES-one-task-per-window.md` 补齐多条恢复任务的展示或按任务开窗机制；已确认死亡并自动清理的 `interrupted` 记录改为窗口 `InfoBar` 提示，不占死 `CurrentTask`。
 
-- [ ] **5. PC「复制其他文件」遇到 `ReadOnly`（只读）属性文件 100% 复制失败（已实测复现）**
+- [x] **5. PC「复制其他文件」遇到 `ReadOnly`（只读）属性文件 100% 复制失败（已实测复现）**
   - **位置**：`worker/imgzip-worker.ps1:310-314`
   - **问题**：`[IO.File]::Copy` 会把源文件的 `ReadOnly` 属性一并复制给临时文件，紧接着调用 `SetLastWriteTimeUtc` 必抛 `UnauthorizedAccessException`（Access is denied），导致任务降级为 `partial` / `failed`。
   - **修复方向**：Copy 后先将临时文件设为 `Normal` 属性，完成时间写回与 `Move` 后再恢复 `$basicAttributes`。
@@ -88,12 +88,12 @@
   - **问题**：并发池中各 `run_one` 子 shell 创建各自的 `$output/.imgzip-$JOB_ID-$index`，父 shell 的 `$stage` 在并发循环期间一直为空，取消进入 `cancelled()` 时无法清理任何被中断子任务的暂存目录。
   - **修复方向**：在 `cancelled()` 中清理 `"$output"/.imgzip-"$JOB_ID"-*`。
 
-- [ ] **13. PC 失败详情正则漏掉 `.*`，把 `caesiumclt` 具体错误原因全部截断**
+- [x] **13. PC 失败详情正则漏掉 `.*`，把 `caesiumclt` 具体错误原因全部截断**
   - **位置**：`worker/imgzip-worker.ps1:429`
   - **问题**：正则 `'(?m)^\[(?:Error|Skipped)\]\s+' + [regex]::Escape($src) + '\s+->'` 未匹配 `->` 之后的内容，导致 `$Matches[0]` 在 `->` 处截断，失败详情丢失具体原因。
   - **修复方向**：正则末尾补上 `.*$`。
 
-- [ ] **14. PC 批次 `finally` 清理 `$stage` 失败会穿透中断整个任务，甚至把全成功任务报成 `failed`**
+- [x] **14. PC 批次 `finally` 清理 `$stage` 失败会穿透中断整个任务，甚至把全成功任务报成 `failed`**
   - **位置**：`worker/imgzip-worker.ps1:449`
   - **问题**：`finally` 中的 `Remove-Item -LiteralPath $stage -Recurse -Force` 未捕获异常；若临时目录被杀毒软件或索引服务短暂占用，异常会打断剩余批次并落入顶层 `catch`，可能将全成功的任务标为 `failed`。
   - **修复方向**：短重试 + 捕获异常仅写 stderr 诊断，不覆盖任务终态。
