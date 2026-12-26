@@ -659,6 +659,18 @@ await Test("worker client refuses unconfirmed termination without a process id",
     var stopped = await tracker.TerminateAsync(Guid.NewGuid().ToString("N"), 0, default);
     Check(!stopped, "TerminateAsync treated missing PID as confirmed stopped");
 });
+await Test("source validation rejects drive root and AdvancedSummary handles NaN", async () =>
+{
+    var store = new ConfigStore(Path.Combine(scratch, "ui-validation"));
+    var vm = new MainViewModel(new FakeWorker(), store, "unused");
+    await vm.InitializeAsync();
+    var rootDir = OperatingSystem.IsWindows() ? @"C:\" : "/";
+    await vm.SetSourcesAsync([rootDir]);
+    Check(!vm.HasSources && vm.Message.Contains("磁盘根目录"), $"Drive root was not rejected: '{vm.Message}'");
+    vm.Quality = double.NaN;
+    vm.Pixels = double.NaN;
+    Check(!vm.AdvancedSummary.Contains("NaN", StringComparison.Ordinal), $"AdvancedSummary rendered NaN: '{vm.AdvancedSummary}'");
+});
 Console.WriteLine($"\n{checks} checks passed. No visual or interactive browser/Windows validation performed.");
 Console.WriteLine("Evidence: " + scratch);
 

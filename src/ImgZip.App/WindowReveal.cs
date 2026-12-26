@@ -35,6 +35,7 @@ internal static class WindowReveal
     private const uint WmActivateApp = 0x001C;
     private const uint SubclassId = 0x494D_475A; // 'IMGZ'，同一 HWND 只需唯一
 
+    private static readonly SubclassProc SubclassDelegate = Proc;
     private static Action<IntPtr>? onReveal;
     private static bool revealing;
 
@@ -43,13 +44,13 @@ internal static class WindowReveal
     {
         if (handle == IntPtr.Zero) return;
         onReveal = reveal;
-        SetWindowSubclass(handle, Proc, SubclassId, IntPtr.Zero);
+        SetWindowSubclass(handle, SubclassDelegate, SubclassId, IntPtr.Zero);
     }
 
     public static void Detach(IntPtr handle)
     {
         if (handle == IntPtr.Zero) return;
-        RemoveWindowSubclass(handle, Proc, SubclassId);
+        RemoveWindowSubclass(handle, SubclassDelegate, SubclassId);
     }
 
     private static IntPtr Proc(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam, IntPtr id, IntPtr data)

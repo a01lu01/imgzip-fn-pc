@@ -62,7 +62,6 @@
                 <ComboBox Grid.Row="1" Header="缩放方式" SelectedIndex="{Binding ResizeIndex, Mode=TwoWay}" HorizontalAlignment="Stretch"><ComboBoxItem Content="不缩放" /><ComboBoxItem Content="按长边" /><ComboBoxItem Content="按短边" /><ComboBoxItem Content="固定宽度" /><ComboBoxItem Content="固定高度" /></ComboBox>
                 <NumberBox Grid.Row="1" Grid.Column="1" Header="尺寸（px · 等比缩放）" Value="{Binding Pixels, Mode=TwoWay}" Minimum="1" IsEnabled="{Binding CanResize}" SpinButtonPlacementMode="Compact" />
                 <NumberBox Grid.Row="2" Header="目标体积（字节 · 0 为不限）" Value="{Binding MaxSize, Mode=TwoWay}" Minimum="0" IsEnabled="{Binding CanSetQuality}" SpinButtonPlacementMode="Compact" />
-                <NumberBox Grid.Row="2" Grid.Column="1" Header="并行线程" Value="{Binding Threads, Mode=TwoWay}" Minimum="1" Maximum="64" SpinButtonPlacementMode="Compact" />
               </Grid>
               <StackPanel Orientation="Horizontal" Spacing="16"><CheckBox Content="无损压缩" IsChecked="{Binding Lossless, Mode=TwoWay}" FontSize="12" /><CheckBox Content="不放大小图" IsChecked="{Binding NoUpscale, Mode=TwoWay}" IsEnabled="{Binding CanResize}" FontSize="12" /><CheckBox Content="仅预演" IsChecked="{Binding DryRun, Mode=TwoWay}" FontSize="12" /></StackPanel>
               <TextBlock Text="无损模式不使用质量和目标体积参数，格式转换与缩放仍可能改变图片。预演只检查任务，不生成文件。" Style="{StaticResource SecondaryText}" />

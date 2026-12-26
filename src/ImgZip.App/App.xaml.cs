@@ -43,7 +43,9 @@ public partial class App : Application
         broker = new InstanceBroker();
         if (!broker.IsFirst)
         {
-            try { await broker.SendAsync(paths); } finally { Exit(); }
+            try { await broker.SendAsync(paths); }
+            catch { }
+            finally { broker.Dispose(); Exit(); }
             return;
         }
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ImgZip");
@@ -152,7 +154,7 @@ public partial class App : Application
             WindowReveal.Detach(handle);
             windows.Remove(window);
             // 关掉最后一个窗口时整个应用退出；否则只移除这个窗口，其他任务继续。
-            if (windows.Count == 0) Exit();
+            if (windows.Count == 0) { broker?.Dispose(); Exit(); }
         };
         BringToFront(window);
         return window;

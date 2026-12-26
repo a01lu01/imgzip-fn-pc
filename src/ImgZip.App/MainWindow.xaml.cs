@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using ImgZip.Core;
 using Microsoft.UI.Windowing;
@@ -21,7 +20,6 @@ public sealed partial class MainWindow : Window
     private bool synchronizingTheme;
     private bool synchronizingEngine;
 
-    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
     private readonly (int X, int Y)? cascadeOffset;
     private readonly CompressionTaskViewModel? recoveredTask;
     private readonly Action? onInitialized;
@@ -211,9 +209,9 @@ public sealed partial class MainWindow : Window
     {
         if (TaskOf(sender) is { } task) await Safe(() => ViewModel.ResumeTaskAsync(task));
     }
-    private void TaskOpen_Click(object sender, RoutedEventArgs e)
+    private async void TaskOpen_Click(object sender, RoutedEventArgs e)
     {
-        if (TaskOf(sender) is { } task) OpenFolder(task.OpenOutputPath);
+        if (TaskOf(sender) is { } task) await OpenFolderAsync(task.OpenOutputPath);
     }
     private async void TaskFailures_Click(object sender, RoutedEventArgs e)
     {
@@ -250,15 +248,16 @@ public sealed partial class MainWindow : Window
         if (!loaded || synchronizingTheme) return;
         await Safe(() => ViewModel.SetThemeAsync(ThemeSelector.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" }));
     }
-    private void OpenOutput_Click(object sender, RoutedEventArgs e)
+    private async void OpenOutput_Click(object sender, RoutedEventArgs e)
     {
-        OpenFolder(ViewModel.OpenOutputPath);
+        await OpenFolderAsync(ViewModel.OpenOutputPath);
     }
-    private void OpenFolder(string path)
+    private async Task OpenFolderAsync(string path)
     {
         try
         {
-            if (!Directory.Exists(path)) { ViewModel.Message = "输出目录当前不可访问，请检查共享连接。"; return; }
+            var exists = await Task.Run(() => Directory.Exists(path));
+            if (!exists) { ViewModel.Message = "输出目录当前不可访问，请检查共享连接。"; return; }
             var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
             start.ArgumentList.Add(path);
             Process.Start(start)?.Dispose();

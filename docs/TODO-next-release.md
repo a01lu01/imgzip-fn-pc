@@ -2,7 +2,7 @@
 
 记录日期：2026-12-03（2026-12-26 合并第二轮代码审查）
 基线版本：`0.5.0`（`ff611a1`，`build/test.ps1` 74 组 C# + 5 组 NAS Bash 通过）
-当前状态：已制定 6 批修复与提交计划，按批次推进。
+当前状态：6 批共 25 项待办全部修复并完成本地提交（待用户确认是否推送及打包）。
 
 ---
 
@@ -78,7 +78,7 @@
   - **问题**：在窗口 B 提交重复来源时，`TryFocusDuplicate` 调用 `Report(...)` 把提示发给了窗口 A，窗口 B 无任何反馈；任意窗口启动任务成功后的 `Report("")` 也会误清窗口 A 正显示的错误提示。
   - **修复方向**：`Report` 增加目标 `Attachment? owner` 参数，按发起窗口路由。
 
-- [ ] **11. 高级设置「并行线程」输入框被无条件覆写，实为无效控件**
+- [x] **11. 高级设置「并行线程」输入框被无条件覆写，实为无效控件**
   - **位置**：`src/ImgZip.App/MainWindow.xaml:65`、`src/ImgZip.Core/TaskCoordinator.cs:363-366`
   - **问题**：修改高级设置中的「并行线程」既不切 `custom` 预设，任务拿到名额时 `WaitForSlotAsync` 还会直接把 `Options.Threads` 覆写为 `cores / activePc`（PC）或 `EffectiveNasConcurrency`（NAS）。
   - **修复方向**：移除该控件（性能并发已统一收敛至「设置」对话框），或明确改为对单个 PC 任务的线程上限生效。
@@ -108,7 +108,7 @@
   - **问题**：`awk` 匹配条件 `tolower($0)==tolower(sec)` 与 `tolower($1)=="path"` 在等号前无空格、节名带缩进或行尾含空白/`\r` 时会解析失败或拼出带尾随空格的路径。
   - **修复方向**：解析前去除 `\r` 与首尾空白，并按 `=` 切分键名匹配 `path`。
 
-- [ ] **17. 打开 NAS 输出目录同步调 `Directory.Exists`，共享离线/休眠时会冻结所有窗口 UI**
+- [x] **17. 打开 NAS 输出目录同步调 `Directory.Exists`，共享离线/休眠时会冻结所有窗口 UI**
   - **位置**：`src/ImgZip.App/MainWindow.xaml.cs:251-261`（另见 `src/ImgZip.Core/MainViewModel.cs:176-180` 每次 `NotifyDerived` 同步查 `DriveInfo.DriveType`）
   - **问题**：`OpenFolder` 在 UI 线程同步检查 UNC 路径，共享不可达时 SMB 超时会卡死整个 WinUI 进程；映射盘属性每次属性通知重复同步查询也易带来阻塞。
   - **修复方向**：路径可达性检测移至后台线程（`Task.Run`），并缓存映射盘网络属性。
@@ -127,17 +127,17 @@
   - **问题**：清空来源后，空草稿的引擎栏仍残留上一次「来源在本机，已临时切到 PC（记住的偏好是 NAS）」提示。
   - **修复方向**：在 `ClearSources()` 中清空 `fallbackNotice` 并触发属性变更通知。
 
-- [ ] **20. `WindowReveal` P/Invoke 回调委托显式持久化**
+- [x] **20. `WindowReveal` P/Invoke 回调委托显式持久化**
   - **位置**：`src/ImgZip.App/WindowReveal.cs:46-52`
   - **问题**：`SetWindowSubclass` / `RemoveWindowSubclass` 直接传方法组 `Proc`；虽然静态方法组通常有编译器缓存，显式字段持有可彻底保证非托管函数指针地址一致。
   - **修复方向**：提取为 `private static readonly SubclassProc SubclassDelegate = Proc;`。
 
-- [ ] **21. 边界加固小项**
+- [x] **21. 边界加固小项**
   - `src/ImgZip.App/App.xaml.cs:155`：关闭最后一个窗口调用 `Exit()` 前未调 `broker?.Dispose()`。
   - `src/ImgZip.Core/TaskCoordinator.cs:165-180`：`UpdateTasksAsync` 应处理 `Dispatch`（如 `DispatcherQueue.TryEnqueue` 返回 `false`）在关窗临界时序下回调不执行导致 `TaskCompletionSource` 挂起的隐患。
   - `worker/imgzip-worker.ps1:263-291`：评估组批时每 150ms 轮询 `$Stage` 搬移产物与引擎执行 `--keep-dates` 写回文件时间的并发时序窗口。
 
-- [ ] **22. 非首实例管道转发超时未捕获导致未处理崩溃；超 64 KB 多选路径静默丢弃**
+- [x] **22. 非首实例管道转发超时未捕获导致未处理崩溃；超 64 KB 多选路径静默丢弃**
   - **位置**：`src/ImgZip.App/App.xaml.cs:44-48`、`src/ImgZip.App/InstanceBroker.cs:44`
   - **问题**：`try { await broker.SendAsync(paths); } finally { Exit(); }` 缺少 `catch`，首实例卡死或正在退出时二实例超时会在 `async void OnLaunched` 触发未处理异常；`ListenAsync` 对超过 65536 字符的多选路径静默丢弃。
   - **修复方向**：转发时捕获超时与 IO 异常并温和退出或提示；评估提高或分块传输管道消息上限。
@@ -147,7 +147,7 @@
   - **问题**：`FinalizeTaskAsync` 仅移除 `succeeded` / `dryRun` / `emptyResult`，其余终态任务在对应窗口关闭后仍一直留在 `Coordinator.Tasks` 与 `taskIndex` 中，直至应用退出。
   - **修复方向**：对应窗口关闭且任务已终态确认时从协调者移除，并在收尾时释放 `QueueCancellation`。
 
-- [ ] **24. 输入校验与陈旧代码杂项**
+- [x] **24. 输入校验与陈旧代码杂项**
   - `src/ImgZip.Core/MainViewModel.cs:229-238`：选源阶段未拦截驱动器根目录（如 `D:\`）与不存在的路径；清空高级设置 `NumberBox` 时 `AdvancedSummary` 会渲染出 `NaN`。
   - `src/ImgZip.App/app.manifest:3`：`assemblyIdentity version` 仍为 `0.2.0.0`。
   - `src/ImgZip.App/MainWindow.xaml.cs:24`：残留未使用的 `GetDpiForWindow` P/Invoke 声明。

@@ -41,7 +41,7 @@ internal sealed class InstanceBroker : IDisposable
                 await pipe.WaitForConnectionAsync(stop.Token);
                 using var reader = new StreamReader(pipe);
                 var line = await reader.ReadLineAsync(stop.Token);
-                if (line is { Length: < 65536 }) receive(Wire.Decode<string[]>(line));
+                if (line is { Length: < 1024 * 1024 }) receive(Wire.Decode<string[]>(line));
             }
             catch (OperationCanceledException) { break; }
             catch (IOException) { }

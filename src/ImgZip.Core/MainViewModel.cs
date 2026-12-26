@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -171,12 +172,19 @@ public partial class MainViewModel : ObservableObject
         "cancelling" => "正在取消…", "cancelled" => "任务已取消", "succeeded" => "压缩完成", "partial" => "部分图片未完成",
         "failed" => "任务未完成", "dryRun" => "预演完成", "unknown" => "任务状态尚未确认", "emptyResult" => "没有可压缩的图片", _ => State
     };
-    public string AdvancedSummary => $"{(Lossless ? "无损" : $"{Quality:0} 质量")} · {(ResizeIndex == 0 ? "原始尺寸" : $"{Pixels:0} px")} · {(NoUpscale ? "不放大小图" : "允许放大")}";
+    public string AdvancedSummary => $"{(Lossless ? "无损" : double.IsFinite(Quality) ? $"{Quality:0} 质量" : "未设置")} · {(ResizeIndex == 0 ? "原始尺寸" : double.IsFinite(Pixels) ? $"{Pixels:0} px" : "未设置")} · {(NoUpscale ? "不放大小图" : "允许放大")}";
 
+    private static readonly ConcurrentDictionary<string, (bool IsNetwork, DateTimeOffset ExpiresAt)> DriveTypeCache = new(StringComparer.OrdinalIgnoreCase);
     private static bool LooksLikeMappedDrive(string path)
     {
         if (!OperatingSystem.IsWindows() || path.Length < 3 || path[1] != ':') return false;
-        try { return new DriveInfo(path[..3]).DriveType == DriveType.Network; } catch { return false; }
+        var root = path[..3];
+        var now = DateTimeOffset.UtcNow;
+        if (DriveTypeCache.TryGetValue(root, out var cached) && cached.ExpiresAt > now) return cached.IsNetwork;
+        var isNetwork = false;
+        try { isNetwork = new DriveInfo(root).DriveType == DriveType.Network; } catch { }
+        DriveTypeCache[root] = (isNetwork, now.AddSeconds(10));
+        return isNetwork;
     }
     protected override void OnPropertyChanged(PropertyChangedEventArgs e)
     {
@@ -241,9 +249,16 @@ public partial class MainViewModel : ObservableObject
         if (paths.Length == 0) return;
         if (paths.Length > 1 && (paths.Any(Directory.Exists) || paths.Select(Path.GetDirectoryName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1))
         { Message = "请选择一个文件夹，或同一目录内的多张图片。"; return; }
+        if (paths.Length == 1 && !paths[0].StartsWith(@"\\")
+            && string.Equals(
+                paths[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetPathRoot(paths[0])?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+        { Message = "请选择子文件夹，不要直接选择磁盘根目录。"; return; }
         sources = paths;
         FolderSource = paths.Length == 1 && Directory.Exists(paths[0]);
-        SourceTitle = paths.Length > 1 ? $"已选择 {paths.Length} 张图片" : Path.GetFileName(paths[0].TrimEnd(Path.DirectorySeparatorChar));
+        var title = paths.Length > 1 ? $"已选择 {paths.Length} 张图片" : Path.GetFileName(paths[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        SourceTitle = string.IsNullOrWhiteSpace(title) ? paths[0] : title;
         SourcePath = string.Join("; ", paths); SourceSummary = "开始前将统计当前处理范围";
         OutputPath = "源目录_compressed（已存在时自动编号）";
         State = "ready"; Message = ""; ResultSummary = "原始图片保持不变";
