@@ -52,7 +52,7 @@ public partial class App : Application
         var store = new ConfigStore(directory);
         // 应用级单例：名额池与任务记录只此一份，所有窗口共享。
         var dispatcher = DispatcherQueue.GetForCurrentThread();
-        coordinator = new TaskCoordinator(worker, new TaskStore(directory), action => dispatcher.TryEnqueue(() => action()));
+        coordinator = new TaskCoordinator(worker, new TaskStore(directory), action => dispatcher.TryEnqueue(() => action()), tryDispatch: action => dispatcher.TryEnqueue(() => action()));
         // 无参数启动（双击图标）：把用户叫回来，而不是再堆一个空窗口。
         // 带 --path 启动则一定新开窗口：新来源归新窗口，不劫持已有草稿。
         if (paths.Length == 0) Recall(worker, store);
@@ -140,9 +140,9 @@ public partial class App : Application
     private MainWindow? FindBlankDraft() =>
         windows.FirstOrDefault(w => !w.ViewModel.HasCurrentTask && !w.ViewModel.HasSources);
 
-    private MainWindow OpenWindow(IWorkerClient worker, ConfigStore store, string[] paths)
+    private MainWindow OpenWindow(IWorkerClient worker, ConfigStore store, string[] paths, CompressionTaskViewModel? recoveredTask = null)
     {
-        var window = new MainWindow(worker, store, coordinator!, paths, NextCascadeOffset());
+        var window = new MainWindow(worker, store, coordinator!, paths, NextCascadeOffset(), recoveredTask, () => OpenRecoveredWindows(worker, store));
         windows.Add(window);
         // 合并后的任务栏按钮点一下只能还原一个窗口；挂上子类过程，让其余最小化的窗口跟上。
         var handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
@@ -156,6 +156,15 @@ public partial class App : Application
         };
         BringToFront(window);
         return window;
+    }
+
+    private void OpenRecoveredWindows(IWorkerClient worker, ConfigStore store)
+    {
+        foreach (var task in coordinator!.UnassignedTasks())
+        {
+            if (windows.Any(w => w.ViewModel.CurrentTask?.JobId == task.JobId)) continue;
+            OpenWindow(worker, store, [], task);
+        }
     }
 
     private (int X, int Y)? NextCascadeOffset()

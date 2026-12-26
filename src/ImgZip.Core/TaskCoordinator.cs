@@ -17,16 +17,18 @@ public sealed class TaskCoordinator
     private readonly SemaphoreSlim configGate = new(1, 1);
     private Task? recovery;
 
-    public TaskCoordinator(IWorkerClient worker, ITaskStore taskStore, Action<Action>? dispatch = null, IProcessProbe? probe = null)
+    public TaskCoordinator(IWorkerClient worker, ITaskStore taskStore, Action<Action>? dispatch = null, IProcessProbe? probe = null, Func<Action, bool>? tryDispatch = null)
     {
         this.worker = worker; this.taskStore = taskStore;
         this.probe = probe ?? new SystemProcessProbe();
+        this.tryDispatch = tryDispatch;
         Dispatch = dispatch ?? (action => action());
         // 执行层进程一起动就记下 PID 与启动时刻，重启时据此判断任务是否真的还在跑。
         if (worker is IWorkerTracker tracker) tracker.ProcessStarted += RememberProcess;
     }
 
     private readonly IProcessProbe probe;
+    private readonly Func<Action, bool>? tryDispatch;
 
     private void RememberProcess(string jobId, int pid, DateTimeOffset startedAt)
     {
@@ -118,14 +120,16 @@ public sealed class TaskCoordinator
         if (window is not null) { window.DerivedChangedCallback?.Invoke(); return; }
         foreach (var item in Live) item.DerivedChangedCallback?.Invoke();
     }
-    private void Report(string notice) => Default?.ReportCallback?.Invoke(notice);
+    private void Report(string notice, Attachment? target = null) => (target ?? Default)?.ReportCallback?.Invoke(notice);
 
     // ---- 权威配置：单一真相源，多个窗口共享 ----
+    public bool ConfigLoaded { get; private set; }
     public AppConfig Config { get; private set; } = new();
     /// <summary>由窗口初始化时写入从磁盘读出的配置；不落盘。</summary>
     public void AdoptConfig(AppConfig config)
     {
         Config = config;
+        ConfigLoaded = true;
         foreach (var window in Live) window.ConfigChangedCallback?.Invoke();
     }
     /// <summary>读-改-写：避免两个窗口各持副本、后写者回滚前者。</summary>
@@ -166,7 +170,7 @@ public sealed class TaskCoordinator
     private Task UpdateTasksAsync(Func<Task> update)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Dispatch(async () =>
+        async void Run()
         {
             try
             {
@@ -176,7 +180,12 @@ public sealed class TaskCoordinator
                 completion.TrySetResult();
             }
             catch (Exception ex) { completion.TrySetException(ex); }
-        });
+        }
+        if (tryDispatch is not null)
+        {
+            if (!tryDispatch(Run)) Run();
+        }
+        else Dispatch(Run);
         return completion.Task;
     }
 
@@ -234,10 +243,16 @@ public sealed class TaskCoordinator
                     ResultSummary = queued ? "等待手动继续" : alive ? "正在运行" : "状态待确认"
                 };
                 foreach (var failure in record.Failures) task.Failures.Add(failure);
-                taskIndex[task.JobId] = task; Tasks.Add(task); AttachTask(task, null);
-                // 接管的进程没有本会话句柄，但 PID 已写进任务，强制关闭时仍能按 PID 终止。
-                // 有 PID 且进程已不在：确定已停止，直接定论，不再要求人工确认。
-                if (interrupted) await FinalizeInterruptedAsync(task);
+                taskIndex[task.JobId] = task; Tasks.Add(task);
+                // 已确认死亡的记录不占死冷启动窗口的 CurrentTask：直接收尾并通过 InfoBar 告知。
+                if (interrupted)
+                {
+                    await FinalizeInterruptedAsync(task);
+                    Report(task.Message);
+                    continue;
+                }
+                // 只有首发窗口尚未绑定任何任务时才认领第一条未结束恢复记录；其余留给 App 层按窗认领。
+                if (Default is { Jobs.Count: 0 } free) AttachTask(task, free);
             }
             if (result.Errors.Count > 0) Report(string.Join("\n\n", result.Errors));
             // 任务目录的历史残留一并收掉：没有对应记录就说明那个任务早已收尾或从未落盘。
@@ -295,17 +310,46 @@ public sealed class TaskCoordinator
         });
         if (task.TerminalConfirmed) await FinalizeTaskAsync(task, remove: true);
     }
+    /// <summary>尚未绑定到任何窗口的未结束任务（例如重启时恢复出的第 2 条及以上记录）。</summary>
+    public IReadOnlyList<CompressionTaskViewModel> UnassignedTasks() =>
+        Tasks.Where(t => !t.TerminalConfirmed && OwnerOf(t.JobId) is null).ToArray();
+
+    /// <summary>让指定窗口认领一条尚未绑定的恢复任务。</summary>
+    public void ClaimTask(Attachment owner, CompressionTaskViewModel task)
+    {
+        owner.Jobs.Add(task.JobId);
+        owner.SinkCallback?.Invoke(task);
+        MirrorTask(task);
+        NotifyTasks(task);
+    }
+
+    /// <summary>窗口关闭时释放已确认终态的任务内存与等待令牌。</summary>
+    public void ReleaseTerminal(string? jobId)
+    {
+        if (string.IsNullOrEmpty(jobId)) return;
+        _ = UpdateTasksAsync(() =>
+        {
+            if (taskIndex.TryGetValue(jobId, out var task) && task.TerminalConfirmed)
+            {
+                Tasks.Remove(task);
+                taskIndex.Remove(jobId);
+                task.DisposeQueue();
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     public async Task<CompressionTaskViewModel?> StartAsync(Attachment? owner, WorkerRequest request, int engineIndex)
     {
         CompressionTaskViewModel? task = null;
         await UpdateTasksAsync(async () =>
         {
-            if (TryFocusDuplicate(request.Sources)) return;
+            if (TryFocusDuplicate(request.Sources, owner)) return;
             task = new(request, engineIndex);
             taskIndex[task.JobId] = task; Tasks.Insert(0, task); AttachTask(task, owner);
             try { await taskStore.SaveAsync(Record(task, "queued")); }
             catch (Exception ex) { await FailBeforeStartAsync(task, ex); return; }
-            Report("");
+            Report("", owner);
             // Schedule without running reentrantly while this transition owns the gate.
             task.Execution = RunTaskAsync(task);
             NotifyDerived(task); NotifyTasks(task);
@@ -318,35 +362,35 @@ public sealed class TaskCoordinator
         {
             if (task.CanResume && taskIndex.ContainsKey(task.JobId))
             {
-                task.State = "queued"; task.Message = ""; task.ResultSummary = "排队等待执行";
+                task.State = "queued"; task.Message = ""; task.ResultSummary = "";
                 MirrorTask(task); task.Execution = RunTaskAsync(task); NotifyTasks(task);
             }
             return Task.CompletedTask;
         });
     }
-    private bool TryFocusDuplicate(string[] requested)
+    private bool TryFocusDuplicate(string[] requested, Attachment? owner)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var existing = Tasks.FirstOrDefault(t => !t.TerminalConfirmed
             && t.Request.Sources.Select(Path.GetFullPath).OrderBy(p => p, comparer)
                 .SequenceEqual(requested.Select(Path.GetFullPath).OrderBy(p => p, comparer), comparer));
         if (existing is null) return false;
-        Report($"该来源已在任务列表中（{existing.StateTitle}），未重复加入。");
+        Report($"该来源已在任务列表中（{existing.StateTitle}），未重复加入。", owner);
         return true;
     }
 
     private async Task<bool> WaitForSlotAsync(CompressionTaskViewModel task)
     {
-        while (!task.QueueCancellation.IsCancellationRequested)
+        while (!task.IsQueueCancelled)
         {
             var ready = false;
             await UpdateTasksAsync(async () =>
             {
-                if (task.TerminalConfirmed || task.QueueCancellation.IsCancellationRequested || !taskIndex.ContainsKey(task.JobId)) return;
+                if (task.TerminalConfirmed || task.IsQueueCancelled || !taskIndex.ContainsKey(task.JobId)) return;
                 var occupied = taskIndex.Values.Count(t => t.EngineIndex == task.EngineIndex && t.OwnsSlot);
                 var limit = task.EngineIndex == 1 ? 1 : EffectivePcConcurrency;
                 var olderQueued = taskIndex.Values.Any(t => t != task && t.EngineIndex == task.EngineIndex && t.IsQueued
-                    && !t.QueueCancellation.IsCancellationRequested && t.CreatedAt < task.CreatedAt);
+                    && !t.IsQueueCancelled && t.CreatedAt < task.CreatedAt);
                 if (occupied >= limit || olderQueued)
                 {
                     // 只说「排队中」用户不知道在等谁，也判断不出还要等多久。
@@ -384,6 +428,7 @@ public sealed class TaskCoordinator
             if (task.TerminalConfirmed) return false;
             try { await Task.Delay(150, task.QueueCancellation.Token); }
             catch (OperationCanceledException) { return false; }
+            catch (ObjectDisposedException) { return false; }
         }
         return false;
     }
@@ -394,7 +439,7 @@ public sealed class TaskCoordinator
         await UpdateTasksAsync(() =>
         {
             // A removal/close request can win after reservation or its durable write.
-            if (!task.TerminalConfirmed && !task.QueueCancellation.IsCancellationRequested)
+            if (!task.TerminalConfirmed && !task.IsQueueCancelled)
             { task.RunDispatched = true; launch = true; }
             return Task.CompletedTask;
         });
@@ -440,7 +485,7 @@ public sealed class TaskCoordinator
     }
     private async Task FailBeforeStartAsync(CompressionTaskViewModel task, Exception error)
     {
-        task.QueueCancellation.Cancel();
+        task.CancelQueue();
         task.Apply(new() { JobId = task.JobId, Type = "finished", State = "failed", Message = $"任务未启动，记录无法保存：{error.Message}" });
         task.ResultSummary = "未调用压缩引擎";
         await FinalizeTaskAsync(task); MirrorTask(task);
@@ -465,7 +510,7 @@ public sealed class TaskCoordinator
             task.Message += $"\n任务记录清理失败{(saved ? "，下次启动会按终态恢复" : "，请保留日志重新检查")}：{ex.Message}";
         }
         if (task.Finalized && (remove || task.State is "succeeded" or "dryRun" or "emptyResult"))
-        { Tasks.Remove(task); taskIndex.Remove(task.JobId); }
+        { Tasks.Remove(task); taskIndex.Remove(task.JobId); task.DisposeQueue(); }
         NotifyTasks(task);
     }
     public async Task CancelTaskAsync(CompressionTaskViewModel task)
@@ -476,7 +521,7 @@ public sealed class TaskCoordinator
             if (task.TerminalConfirmed) return;
             if (!task.RunDispatched)
             {
-                task.QueueCancellation.Cancel();
+                task.CancelQueue();
                 task.Apply(new() { JobId = task.JobId, Type = "finished", State = "cancelled", Message = "已移除，未启动压缩任务。" });
                 await FinalizeTaskAsync(task, remove: true); MirrorTask(task);
             }
@@ -504,7 +549,7 @@ public sealed class TaskCoordinator
         {
             snapshot = Tasks.Where(t => !t.TerminalConfirmed).ToArray();
             // Stop ALL queued waiters before cancellation of another task can release a slot.
-            foreach (var task in snapshot.Where(t => !t.RunDispatched)) task.QueueCancellation.Cancel();
+            foreach (var task in snapshot.Where(t => !t.RunDispatched)) task.CancelQueue();
             return Task.CompletedTask;
         });
         await Task.WhenAll(snapshot.Select(t => t.IsUnknown ? InspectTaskAsync(t) : CancelTaskAsync(t)));
@@ -523,7 +568,7 @@ public sealed class TaskCoordinator
         {
             snapshot = Tasks.Where(t => !t.TerminalConfirmed && (onlyJobId is null || t.JobId == onlyJobId)).ToArray();
             // 排队等待者先取消令牌，避免杀进程期间有任务从队列里溜出来启动。
-            foreach (var task in snapshot.Where(t => !t.RunDispatched)) task.QueueCancellation.Cancel();
+            foreach (var task in snapshot.Where(t => !t.RunDispatched)) task.CancelQueue();
             return Task.CompletedTask;
         });
 
@@ -551,7 +596,7 @@ public sealed class TaskCoordinator
                 cleanupErrors.AddRange(StagingCleaner.Clean(task.OutputPath, task.JobId));
             await UpdateTasksAsync(async () =>
             {
-                task.QueueCancellation.Cancel();
+                task.CancelQueue();
                 if (!task.TerminalConfirmed)
                 {
                     task.Apply(new()

@@ -796,7 +796,7 @@ static class LifecycleTests
             var vm = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
             await vm.InitializeAsync();
             Check(!Directory.Exists(staging), "Recovered dead task left its staging directory behind");
-            Check(vm.CurrentTask is { State: "cancelled" }, "Interrupted task was not finalized as cancelled");
+            Check(vm.CurrentTask is null && vm.CanEdit && vm.Message.Contains("已中断"), "Interrupted task locked the startup window or hid the notice");
             Check(vm.Coordinator.Tasks.Count == 0 && !vm.HasUnfinishedTasks, "Interrupted task stayed in the pool");
             Check(worker.Runs.Count == 0, "Interrupted task was relaunched instead of finalized");
         });
@@ -874,6 +874,112 @@ static class LifecycleTests
             worker.EmitProcessStarted(jobId, 98765, DateTimeOffset.UtcNow);
             await Task.Delay(100);
             Check(!Directory.EnumerateFiles(taskDir, "*.json").Any(), "Late ProcessStarted resurrected a deleted task record");
+        });
+        await test("multiple recovered tasks stay unassigned for extra windows to claim", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "multi-recover"));
+            var disk = new TaskStore(config.DirectoryPath);
+            var firstReq = new WorkerRequest { Sources = [Path.Combine(scratch, "mr-1.jpg")], StateDirectory = config.DirectoryPath };
+            var secondReq = new WorkerRequest { Sources = [Path.Combine(scratch, "mr-2.jpg")], StateDirectory = config.DirectoryPath };
+            await disk.SaveAsync(new() { Request = firstReq, Phase = "queued", CreatedAt = DateTimeOffset.UtcNow.AddSeconds(-2) });
+            await disk.SaveAsync(new() { Request = secondReq, Phase = "queued", CreatedAt = DateTimeOffset.UtcNow.AddSeconds(-1) });
+            var worker = new ControlledWorker();
+            var coordinator = new TaskCoordinator(worker, disk);
+            var vm1 = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm1.InitializeAsync();
+            var unassigned = coordinator.UnassignedTasks();
+            Check(vm1.CurrentTask is not null && vm1.CurrentTask.JobId == firstReq.JobId, "First window did not claim the first recovered task");
+            Check(unassigned.Count == 1 && unassigned[0].JobId == secondReq.JobId, "Second recovered task was overwritten or lost");
+            var vm2 = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm2.InitializeAsync();
+            vm2.ClaimRecoveredTask(unassigned[0]);
+            Check(vm2.CurrentTask?.JobId == secondReq.JobId && coordinator.UnassignedTasks().Count == 0, "Second window could not claim its recovered task");
+        });
+        await test("second window initialization preserves authoritative config and SaveConnection preserves LastEngine", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "config-sync"));
+            await config.SaveAsync(new() { PcConcurrency = 2, LastEngine = "pc", Theme = "light" });
+            var disk = new TaskStore(config.DirectoryPath);
+            var worker = new ControlledWorker();
+            var coordinator = new TaskCoordinator(worker, disk);
+            var vm1 = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm1.InitializeAsync();
+            await vm1.SetLastEngineAsync("nas");
+            // 模拟磁盘仍为旧值时第二个窗口初始化，不应覆写协调者的权威配置
+            await config.SaveAsync(new() { PcConcurrency = 2, LastEngine = "pc", Theme = "light" });
+            var vm2 = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm2.InitializeAsync();
+            Check(coordinator.Config.LastEngine == "nas" && vm2.Config.LastEngine == "nas", "Second window init overwrote authoritative config");
+            await vm1.SaveConnectionAsync(new AppConfig { Server = "nas.local", User = "u", KeyPath = @"C:\key", LastEngine = "pc" });
+            Check(coordinator.Config.LastEngine == "nas" && vm1.Config.LastEngine == "nas", "SaveConnectionAsync dropped LastEngine");
+        });
+        await test("duplicate source and start notices route only to the originating window", async () =>
+        {
+            var (vm1, worker, config, disk) = await Model("report-route");
+            var vm2 = new MainViewModel(worker, config, "fixture", null, disk, vm1.Coordinator);
+            await vm2.InitializeAsync();
+            var sharedSource = Path.Combine(scratch, "dup-route.jpg");
+            var run1 = await Start(vm1, "dup-route");
+            await Until(() => worker.Runs.Count == 1);
+            vm1.Message = "窗口 A 自己的提示";
+            await vm2.SetSourcesAsync([sharedSource]);
+            await vm2.StartAsync();
+            Check(vm2.Message.Contains("已在任务列表中"), $"Duplicate notice did not reach window B: '{vm2.Message}'");
+            Check(vm1.Message == "窗口 A 自己的提示", $"Window B duplicate notice polluted window A: '{vm1.Message}'");
+            worker.Finish(worker.Runs[0].JobId, "succeeded");
+            await run1;
+            var vm3 = new MainViewModel(worker, config, "fixture", null, disk, vm1.Coordinator);
+            await vm3.InitializeAsync();
+            var run3 = await Start(vm3, "fresh-route");
+            await Until(() => worker.Runs.Count == 2);
+            Check(vm1.Message == "窗口 A 自己的提示", $"Starting in window C cleared window A's notice: '{vm1.Message}'");
+            worker.Finish(worker.Runs[1].JobId, "succeeded");
+            await run3;
+        });
+        await test("ResumeTaskAsync clears stale result summary when re-queuing", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "resume-summary"));
+            var disk = new TaskStore(config.DirectoryPath);
+            await disk.SaveAsync(new() { Request = new() { Sources = [Path.Combine(scratch, "rs.jpg")], StateDirectory = config.DirectoryPath }, Phase = "queued" });
+            var worker = new ControlledWorker();
+            var vm = new MainViewModel(worker, config, "fixture", null, disk);
+            await vm.InitializeAsync();
+            var task = vm.CurrentTask!;
+            var run = vm.ResumeTaskAsync(task);
+            await Until(() => worker.Runs.Count == 1);
+            Check(!task.HasResultSummary && task.ResultSummary == "", $"Resumed task kept stale summary: '{task.ResultSummary}'");
+            worker.Finish(task.JobId, "succeeded");
+            await run;
+        });
+        await test("ClearSources clears fallback notice", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "clear-fallback"));
+            await config.SaveAsync(new() { Server = "nas.local", User = "u", KeyPath = @"C:\key", EngineMode = "last", LastEngine = "nas" });
+            var disk = new TaskStore(config.DirectoryPath);
+            var worker = new ControlledWorker();
+            var vm = new MainViewModel(worker, config, "fixture", null, disk);
+            await vm.InitializeAsync();
+            await vm.SetSourcesAsync([Path.Combine(scratch, "local-fallback.jpg")]);
+            Check(vm.HasFallbackNotice, "Expected fallback notice for local source under last=nas");
+            vm.ClearSources();
+            Check(!vm.HasFallbackNotice && vm.FallbackNotice == "", $"ClearSources left fallback notice: '{vm.FallbackNotice}'");
+        });
+        await test("UpdateTasksAsync runs inline when tryDispatch returns false and ReleaseTerminal removes failed tasks", async () =>
+        {
+            var config = new ConfigStore(Path.Combine(scratch, "lifecycle", "try-dispatch-release"));
+            var disk = new TaskStore(config.DirectoryPath);
+            var worker = new ControlledWorker();
+            var coordinator = new TaskCoordinator(worker, disk, tryDispatch: _ => false);
+            var vm = new MainViewModel(worker, config, "fixture", null, disk, coordinator);
+            await vm.InitializeAsync();
+            var run = await Start(vm, "inline-fail");
+            await Until(() => worker.Runs.Count == 1);
+            var task = vm.CurrentTask!;
+            worker.Finish(task.JobId, "failed");
+            await run;
+            Check(coordinator.Tasks.Count == 1, "Failed task should stay until its window closes");
+            coordinator.ReleaseTerminal(task.JobId);
+            Check(coordinator.Tasks.Count == 0 && coordinator.Get(task.JobId) is null, "ReleaseTerminal did not remove closed failed task");
         });
     }
 

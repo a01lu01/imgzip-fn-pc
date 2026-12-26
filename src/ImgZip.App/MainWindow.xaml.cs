@@ -23,11 +23,15 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
     private readonly (int X, int Y)? cascadeOffset;
-    public MainWindow(IWorkerClient worker, ConfigStore store, TaskCoordinator coordinator, string[] initialPaths, (int X, int Y)? cascadeOffset = null)
+    private readonly CompressionTaskViewModel? recoveredTask;
+    private readonly Action? onInitialized;
+    public MainWindow(IWorkerClient worker, ConfigStore store, TaskCoordinator coordinator, string[] initialPaths, (int X, int Y)? cascadeOffset = null, CompressionTaskViewModel? recoveredTask = null, Action? onInitialized = null)
     {
         this.store = store;
         this.initialPaths = initialPaths;
         this.cascadeOffset = cascadeOffset;
+        this.recoveredTask = recoveredTask;
+        this.onInitialized = onInitialized;
         ViewModel = new MainViewModel(worker, store, Path.Combine(AppContext.BaseDirectory, "bin", "caesiumclt.exe"), action => DispatcherQueue.TryEnqueue(() => action()), null, coordinator);
         InitializeComponent();
         Root.DataContext = ViewModel;
@@ -52,7 +56,9 @@ public sealed partial class MainWindow : Window
         {
             await ViewModel.InitializeAsync(); ApplyTheme();
             SyncEngineButtons();
-            if (initialPaths.Length > 0) await ViewModel.SetSourcesAsync(initialPaths);
+            if (recoveredTask is not null) ViewModel.ClaimRecoveredTask(recoveredTask);
+            else if (initialPaths.Length > 0) await ViewModel.SetSourcesAsync(initialPaths);
+            onInitialized?.Invoke();
         });
     }
     private void ApplyTheme()
@@ -277,17 +283,40 @@ public sealed partial class MainWindow : Window
     private async void Window_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         SaveWindowPlacement();
-        if (allowClose) { ViewModel.Attachment.Dispose(); return; }
+        if (allowClose)
+        {
+            ViewModel.Coordinator.ReleaseTerminal(ViewModel.CurrentTask?.JobId);
+            ViewModel.Attachment.Dispose();
+            return;
+        }
         // 点 X 直接强制关闭本窗口的任务：杀进程树、清暂存、写终态。
         // 只结束这个窗口自己那一个任务——其他窗口的任务不受影响。
-        if (!ViewModel.CurrentTaskUnfinished) { ViewModel.Attachment.Dispose(); return; }
+        if (!ViewModel.CurrentTaskUnfinished)
+        {
+            ViewModel.Coordinator.ReleaseTerminal(ViewModel.CurrentTask?.JobId);
+            ViewModel.Attachment.Dispose();
+            return;
+        }
         args.Cancel = true;
         if (showingClose) return;
         showingClose = true;
         try
         {
-            await ViewModel.ForceCloseAsync();
+            var report = await ViewModel.ForceCloseAsync();
+            if (!report.FullyStopped || report.CleanupErrors.Count > 0)
+            {
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme,
+                    Title = "任务关闭未完全确认",
+                    Content = new TextBlock { Text = ViewModel.Message, TextWrapping = TextWrapping.Wrap },
+                    PrimaryButtonText = "仍要关闭",
+                    CloseButtonText = "留在此窗口"
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            }
             allowClose = true;
+            ViewModel.Coordinator.ReleaseTerminal(ViewModel.CurrentTask?.JobId);
             ViewModel.Attachment.Dispose();
             Close();
         }

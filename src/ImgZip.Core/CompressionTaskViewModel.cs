@@ -33,7 +33,24 @@ public partial class CompressionTaskViewModel : ObservableObject
     public bool TerminalConfirmed { get; internal set; }
     /// <summary>终态收尾（删任务记录、成功则移出列表）是否已执行，保证幂等。</summary>
     public bool Finalized { get; internal set; }
+    private volatile bool queueCancelled;
+    private int queueDisposed;
     internal CancellationTokenSource QueueCancellation { get; } = new();
+    internal bool IsQueueCancelled => queueCancelled;
+    internal void CancelQueue()
+    {
+        queueCancelled = true;
+        try { if (Volatile.Read(ref queueDisposed) == 0) QueueCancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+    internal void DisposeQueue()
+    {
+        if (Interlocked.Exchange(ref queueDisposed, 1) == 0)
+        {
+            queueCancelled = true;
+            QueueCancellation.Dispose();
+        }
+    }
     internal bool OwnsSlot { get; set; }
     internal bool RunDispatched { get; set; }
     internal string PersistedPhase { get; set; } = "queued";

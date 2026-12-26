@@ -35,7 +35,7 @@
   - **问题**：`RememberProcess` 在 `ExecuteAsync` 线程无锁读取非线程安全的 `taskIndex`，并 fire-and-forget 调用 `PersistProcessAsync`。若任务极快结束，`FinalizeTaskAsync` 刚删掉记录，滞后的 `PersistProcessAsync` 可能把 `launching` 记录重新写回磁盘导致下次重启任务复活；且 `Record()` 读 `task.Failures.ToArray()` 也有跨线程集合修改隐患。
   - **修复方向**：将 `RememberProcess` 切入 `UpdateTasksAsync`（`taskGate` 内）串行执行，写盘前二次校验 `!task.TerminalConfirmed && !task.Finalized`。
 
-- [ ] **4. 一窗一任务下的重启恢复缺陷（多条恢复任务被吞 + 单条已中断任务锁死冷启动窗口）**
+- [x] **4. 一窗一任务下的重启恢复缺陷（多条恢复任务被吞 + 单条已中断任务锁死冷启动窗口）**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:198-245`、`src/ImgZip.App/MainWindow.xaml:78-80`、`src/ImgZip.App/MainWindow.xaml.cs:283`
   - **问题**：
     - 窗口改为单任务卡片（`CurrentTask`）后，若重启存在 ≥ 2 条未结束记录，`RecoverTasksAsync` 循环调 `AttachTask(task, null)` 会不断覆盖首个窗口的 `CurrentTask`，前面任务在 UI 上失踪却仍占名额、关窗也杀不到。
@@ -47,7 +47,7 @@
   - **问题**：`[IO.File]::Copy` 会把源文件的 `ReadOnly` 属性一并复制给临时文件，紧接着调用 `SetLastWriteTimeUtc` 必抛 `UnauthorizedAccessException`（Access is denied），导致任务降级为 `partial` / `failed`。
   - **修复方向**：Copy 后先将临时文件设为 `Normal` 属性，完成时间写回与 `Move` 后再恢复 `$basicAttributes`。
 
-- [ ] **6. 强制关闭产生「进程未能确认停止 / 暂存目录无法删除」告警时窗口立即关闭，用户看不到提示**
+- [x] **6. 强制关闭产生「进程未能确认停止 / 暂存目录无法删除」告警时窗口立即关闭，用户看不到提示**
   - **位置**：`src/ImgZip.App/MainWindow.xaml.cs:289-292`、`src/ImgZip.Core/MainViewModel.Tasks.cs:73-86`
   - **问题**：`MainViewModel.ForceCloseAsync()` 将未确认停止与清理失败写入 `Message`，但 `Window_Closing` 丢弃了返回值并直接 `Close()` 销毁窗口。
   - **修复方向**：检查返回的 `ForceCloseReport`，在 `!report.FullyStopped || report.CleanupErrors.Count > 0` 时先弹窗或停留窗口展示提示后再由用户确认关闭。
@@ -66,14 +66,14 @@
   - **问题**：后台 `run_one &` 结束后主循环只用 `kill -0 "$pid"` 判断存活而不调用 `wait "$pid"`；僵尸进程（`Z`）对 `kill -0` 仍返回 0，有导致主循环卡死或 `cancelled()` 等满 5 秒误报 `unknown` 的风险。另外远端 `$HOME/.cache/imgzip/jobs/<jobId>` 从未清理。
   - **修复方向**：显式 `wait` 收割后台子进程，并为远端已完成/过期 `jobs/` 目录补充清理策略。
 
-- [ ] **9. 多窗口配置覆盖两处隐患**
+- [x] **9. 多窗口配置覆盖两处隐患**
   - **位置**：`src/ImgZip.Core/MainViewModel.cs:206-215,356-358`
   - **问题**：
     - 每个新窗口 `InitializeAsync()` 都重读磁盘并无条件调用 `Coordinator.AdoptConfig(Config)`，可能回滚前一个窗口更新的内存配置或覆盖临时主题。
     - `SaveConnectionAsync` 合并权威配置时只保留了 `Theme` 和 `CopySkippedFiles`，漏保留 `LastEngine`，保存连接设置或导入旧配置时会把最新的 `LastEngine` 覆盖掉。
   - **修复方向**：后续窗口优先沿用协调者已加载配置（或仅首次初始化采纳磁盘配置）；`SaveConnectionAsync` 一并保留 `LastEngine`。
 
-- [ ] **10. 多窗口 `Report()` 永远发给首个窗口（`Default`）**
+- [x] **10. 多窗口 `Report()` 永远发给首个窗口（`Default`）**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:120,307,333`
   - **问题**：在窗口 B 提交重复来源时，`TryFocusDuplicate` 调用 `Report(...)` 把提示发给了窗口 A，窗口 B 无任何反馈；任意窗口启动任务成功后的 `Report("")` 也会误清窗口 A 正显示的错误提示。
   - **修复方向**：`Report` 增加目标 `Attachment? owner` 参数，按发起窗口路由。
@@ -117,12 +117,12 @@
 
 ## 四、代码审查项 — P2 低危（7 项）
 
-- [ ] **18. `ResumeTaskAsync` 仍将 `ResultSummary` 设为 `"排队等待执行"`**
+- [x] **18. `ResumeTaskAsync` 仍将 `ResultSummary` 设为 `"排队等待执行"`**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:320`
   - **问题**：任务恢复跑起来后，卡片会同时显示「正在压缩…」与「排队等待执行」（复现问题 1b 文案矛盾）。
   - **修复方向**：改为空串 `""`。
 
-- [ ] **19. `ClearSources()` 未清空 `fallbackNotice`**
+- [x] **19. `ClearSources()` 未清空 `fallbackNotice`**
   - **位置**：`src/ImgZip.Core/MainViewModel.cs:252-257`
   - **问题**：清空来源后，空草稿的引擎栏仍残留上一次「来源在本机，已临时切到 PC（记住的偏好是 NAS）」提示。
   - **修复方向**：在 `ClearSources()` 中清空 `fallbackNotice` 并触发属性变更通知。
@@ -142,7 +142,7 @@
   - **问题**：`try { await broker.SendAsync(paths); } finally { Exit(); }` 缺少 `catch`，首实例卡死或正在退出时二实例超时会在 `async void OnLaunched` 触发未处理异常；`ListenAsync` 对超过 65536 字符的多选路径静默丢弃。
   - **修复方向**：转发时捕获超时与 IO 异常并温和退出或提示；评估提高或分块传输管道消息上限。
 
-- [ ] **23. 失败 / 取消 / 部分失败任务关窗后永不从协调者内存移除，且 `QueueCancellation` 未 `Dispose`**
+- [x] **23. 失败 / 取消 / 部分失败任务关窗后永不从协调者内存移除，且 `QueueCancellation` 未 `Dispose`**
   - **位置**：`src/ImgZip.Core/TaskCoordinator.cs:466-467`、`src/ImgZip.Core/CompressionTaskViewModel.cs:36`
   - **问题**：`FinalizeTaskAsync` 仅移除 `succeeded` / `dryRun` / `emptyResult`，其余终态任务在对应窗口关闭后仍一直留在 `Coordinator.Tasks` 与 `taskIndex` 中，直至应用退出。
   - **修复方向**：对应窗口关闭且任务已终态确认时从协调者移除，并在收尾时释放 `QueueCancellation`。

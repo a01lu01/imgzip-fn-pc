@@ -205,14 +205,25 @@ public partial class MainViewModel : ObservableObject
 
     public async Task InitializeAsync()
     {
-        try { Config = await store.LoadAsync(); CopySkippedFiles = Config.CopySkippedFiles; }
-        catch (Exception ex) { hasConfigurationError = true; Message = $"配置无法读取，原文件已保留。请在设置中导入或保存有效配置：{ex.Message}"; }
-        // 配置是全局的：第一个初始化的窗口把磁盘内容交给协调者，后续窗口沿用同一份。
-        Coordinator.AdoptConfig(Config);
+        // 配置是全局权威副本：只有首次初始化的窗口读盘并写入协调者，后续窗口直接沿用同一份。
+        if (!Coordinator.ConfigLoaded)
+        {
+            try { Config = await store.LoadAsync(); CopySkippedFiles = Config.CopySkippedFiles; }
+            catch (Exception ex) { hasConfigurationError = true; Message = $"配置无法读取，原文件已保留。请在设置中导入或保存有效配置：{ex.Message}"; }
+            Coordinator.AdoptConfig(Config);
+        }
+        else
+        {
+            Config = Coordinator.Config;
+            CopySkippedFiles = Config.CopySkippedFiles;
+        }
         await Coordinator.EnsureRecoveredAsync();
         Coordinator.MarkReady(); NotifyDerived();
         await ProbeSelectedAsync();
     }
+
+    /// <summary>让本窗口认领一条重启时恢复但尚未分配给窗口的任务。</summary>
+    public void ClaimRecoveredTask(CompressionTaskViewModel task) => Coordinator.ClaimTask(Attachment, task);
     public void SelectPreset(string name)
     {
         var options = CompressionOptions.ForPreset(name, new());
@@ -253,7 +264,9 @@ public partial class MainViewModel : ObservableObject
     {
         if (!CanEdit) return;
         sources = []; FolderSource = false; State = "empty"; SourceTitle = "将图片或文件夹拖到这里"; SourcePath = "支持 JPG、PNG、WebP（自动跳过动图）";
-        SourceSummary = "添加来源后开始"; OutputPath = "选择来源后自动生成"; Message = ""; NotifyDerived();
+        SourceSummary = "添加来源后开始"; OutputPath = "选择来源后自动生成"; Message = "";
+        fallbackNotice = ""; OnPropertyChanged(nameof(FallbackNotice)); OnPropertyChanged(nameof(HasFallbackNotice));
+        NotifyDerived();
     }
     private WorkerRequest Request(string operation, string? engine = null) => new()
     {
@@ -354,14 +367,14 @@ public partial class MainViewModel : ObservableObject
         try
         {
             await Coordinator.UpdateConfigAsync(
-                config => draft.Normalize() with { Theme = config.Theme, CopySkippedFiles = config.CopySkippedFiles },
+                config => draft.Normalize() with { Theme = config.Theme, CopySkippedFiles = config.CopySkippedFiles, LastEngine = config.LastEngine },
                 updated => store.SaveAsync(updated));
             Config = Coordinator.Config; hasConfigurationError = false;
         }
         catch
         {
             // 保存失败时窗口仍显示草稿，方便重试；不写入协调者。
-            Config = draft.Normalize() with { Theme = Config.Theme, CopySkippedFiles = Config.CopySkippedFiles };
+            Config = draft.Normalize() with { Theme = Config.Theme, CopySkippedFiles = Config.CopySkippedFiles, LastEngine = Config.LastEngine };
             throw;
         }
         await ProbeSelectedAsync();
