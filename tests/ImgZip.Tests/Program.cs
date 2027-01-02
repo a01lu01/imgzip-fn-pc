@@ -781,6 +781,74 @@ await Test("StagingCleaner sweeps recursive .tmp.mp4 for remux-ts without touchi
     Check(!File.Exists(mineRoot) && !File.Exists(mineSub), "Target job .tmp.mp4 files were not cleaned");
     Check(File.Exists(otherTmp) && File.Exists(finalMp4), "StagingCleaner deleted unrelated files");
 });
+await Test("real PowerShell worker: remux-ts probes ffmpeg, skips existing mp4, falls back on non-AAC, and cleans failed temp", async () =>
+{
+    var missingProbe = await Execute(Request([]) with { Operation = "probe", FfmpegPath = Path.Combine(scratch, "no-such-ffmpeg.exe") });
+    Check(missingProbe.Last().PcAvailable && !missingProbe.Last().PcFfmpegAvailable, $"Missing ffmpeg probe mismatch: {Wire.Encode(missingProbe.Last())}");
+    var readyProbe = await Execute(Request([]) with { Operation = "probe", FfmpegPath = engine });
+    Check(readyProbe.Last().PcAvailable && readyProbe.Last().PcFfmpegAvailable, $"Ready ffmpeg probe mismatch: {Wire.Encode(readyProbe.Last())}");
+
+    var source = await Folder("remux-main", "ok.ts", "exist.ts", "exist.mp4", "nonaac.ts", "fail.ts", "ignored.jpg", "sub/nested.ts");
+    await File.WriteAllTextAsync(Path.Combine(source, "exist.mp4"), "keep-me");
+    var events = await Execute(Request([source], new() { TaskKind = "remux-ts", Recurse = false }) with { FfmpegPath = engine });
+    var last = events.Last();
+    Check(last.State == "partial" && last.Total == 3 && last.Succeeded == 2 && last.Failed == 1 && last.Skipped == 1, Wire.Encode(last));
+    Check(last.Output == source, $"Remux output should be source directory: {last.Output}");
+    Check(await File.ReadAllTextAsync(Path.Combine(source, "ok.mp4")) == "mp4-with-aac-bsf", "ok.mp4 did not use aac_adtstoasc");
+    Check(await File.ReadAllTextAsync(Path.Combine(source, "nonaac.mp4")) == "mp4-without-aac-bsf", "nonaac.mp4 did not fall back without aac_adtstoasc");
+    Check(await File.ReadAllTextAsync(Path.Combine(source, "exist.mp4")) == "keep-me", "Existing mp4 was overwritten");
+    Check(!File.Exists(Path.Combine(source, "fail.mp4")), "Failed ts published an mp4");
+    Check(!File.Exists(Path.Combine(source, "sub", "nested.mp4")), "Non-recursive remux entered subdirectory");
+    Check(!Directory.EnumerateFiles(source, ".imgzip-*.tmp.mp4", SearchOption.AllDirectories).Any(), "Temporary .tmp.mp4 leaked after failure");
+
+    // 开启递归后子目录 nested.ts 应被封装，根目录已存在的 3 个 mp4 全部跳过（fail.ts 仍失败）
+    var recEvents = await Execute(Request([source], new() { TaskKind = "remux-ts", Recurse = true }) with { FfmpegPath = engine });
+    Check(File.Exists(Path.Combine(source, "sub", "nested.mp4")), "Recursive remux missed subdirectory ts");
+    Check(recEvents.Last().Skipped == 3, $"Expected 3 skipped existing mp4s on recursive rerun: {Wire.Encode(recEvents.Last())}");
+});
+await Test("real PowerShell worker: remux-ts dryRun, all-skipped, missing ffmpeg, and cancellation cleanup", async () =>
+{
+    var dryDir = await Folder("remux-dry", "one.ts", "done.ts", "done.mp4");
+    var dryEvents = await Execute(Request([dryDir], new() { TaskKind = "remux-ts", DryRun = true }) with { FfmpegPath = Path.Combine(scratch, "no-such-ffmpeg.exe") });
+    Check(dryEvents.Last().State == "dryRun" && dryEvents.Last().Total == 1 && dryEvents.Last().Skipped == 1, Wire.Encode(dryEvents.Last()));
+    Check(!File.Exists(Path.Combine(dryDir, "one.mp4")), "Dry run created mp4");
+
+    var missingEvents = await Execute(Request([dryDir], new() { TaskKind = "remux-ts" }) with { FfmpegPath = Path.Combine(scratch, "no-such-ffmpeg.exe") });
+    Check(missingEvents.Last().State == "failed" && missingEvents.Last().Message.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase), Wire.Encode(missingEvents.Last()));
+
+    var allSkipDir = await Folder("remux-allskip", "a.ts", "a.mp4");
+    var skipEvents = await Execute(Request([allSkipDir], new() { TaskKind = "remux-ts" }) with { FfmpegPath = engine });
+    Check(skipEvents.Last().State == "succeeded" && skipEvents.Last().Total == 0 && skipEvents.Last().Skipped == 1, Wire.Encode(skipEvents.Last()));
+
+    var cancelDir = await Folder("remux-cancel", "slow.ts");
+    var cancelReq = Request([cancelDir], new() { TaskKind = "remux-ts" }) with { FfmpegPath = engine };
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var cancelEvents = new List<WorkerEvent>();
+    var run = client.ExecuteAsync(cancelReq, e => { cancelEvents.Add(e); if (e.Type == "manifest") started.TrySetResult(); });
+    await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+    await Task.Delay(800);
+    await Execute(cancelReq with { Operation = "cancel" });
+    await run.WaitAsync(TimeSpan.FromSeconds(15));
+    Check(cancelEvents.Last().State == "cancelled", Wire.Encode(cancelEvents.Last()));
+    Check(!File.Exists(Path.Combine(cancelDir, "slow.mp4")), "Cancelled remux published mp4");
+    Check(!Directory.EnumerateFiles(cancelDir, ".imgzip-*.tmp.mp4", SearchOption.AllDirectories).Any(), "Cancelled remux leaked .tmp.mp4");
+});
+await Test("NAS transport fixture: remux-ts probes nasFfmpegAvailable and maps in-place output to UNC", async () =>
+{
+    var key = Path.Combine(scratch, "private-key-reference");
+    if (!File.Exists(key)) await File.WriteAllTextAsync(key, "fixture, not a key");
+    var request = Request([@"\\NAS\photos\trip\clip.ts"], new() { TaskKind = "remux-ts" }) with
+    {
+        Engine = "nas", SshPath = engine,
+        Config = new() { Server = "NAS", User = "nas", KeyPath = key, Port = 2222, NasHosts = ["NAS"] }
+    };
+    var missingFf = await Execute(request with { Operation = "probe", Config = request.Config with { Server = "missing-ffmpeg" } });
+    Check(missingFf.Last().Connected && missingFf.Last().NasAvailable && !missingFf.Last().NasFfmpegAvailable, Wire.Encode(missingFf.Last()));
+    var readyFf = await Execute(request with { Operation = "probe" });
+    Check(readyFf.Last().NasFfmpegAvailable, Wire.Encode(readyFf.Last()));
+    var events = await Execute(request);
+    Check(events.Last().State == "succeeded" && events.Last().OpenOutput == @"\\NAS\photos\trip", Wire.Encode(events.Last()));
+});
 Console.WriteLine($"\n{checks} checks passed. No visual or interactive browser/Windows validation performed.");
 Console.WriteLine("Evidence: " + scratch);
 

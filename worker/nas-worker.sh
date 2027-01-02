@@ -12,6 +12,22 @@ total=0 completed=0 succeeded=0 failed=0 skipped=0 before=0 after=0
 copy_total=0 copy_completed=0 copied=0 copy_failed=0 copied_bytes=0
 output='' stage='' dry=false
 : "${COPY_SKIPPED:=false}"
+: "${TASK_KIND:=image}"
+: "${FFMPEG_PATH:=}"
+resolve_ffmpeg() {
+  local explicit="${IMGZIP_FFMPEG:-$FFMPEG_PATH}" candidate
+  if [ -n "$explicit" ]; then
+    if [ -x "$explicit" ]; then printf '%s' "$explicit"; return 0; fi
+    command -v "$explicit" 2>/dev/null && return 0
+    return 1
+  fi
+  candidate=$(command -v ffmpeg 2>/dev/null || true)
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  for candidate in /usr/trim/bin/ffmpeg /usr/local/bin/ffmpeg "$HOME/bin/ffmpeg"; do
+    if [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  done
+  return 1
+}
 event() {
   local kind="$1" state="$2" path="${3:-}" message="${4:-}" index="${5:--1}" size_before="${6:-$before}" size_after="${7:-$after}"
   printf '{"version":1,"jobId":"%s","type":"%s","state":"%s","total":%s,"completed":%s,"succeeded":%s,"failed":%s,"skipped":%s,"copyTotal":%s,"copyCompleted":%s,"copied":%s,"copyFailed":%s,"copiedBytes":%s,"beforeBytes":%s,"afterBytes":%s,"index":%s,"dryRun":%s,"path64":"%s","output64":"%s","message64":"%s"}\n' \
@@ -26,8 +42,17 @@ cleanup_stage() {
   if [ -n "$stage" ] && [[ "$stage" == "$output"/.imgzip-* ]]; then rm -rf -- "$stage"; fi
 }
 cleanup_all_stages() {
-  # 并发池中每个子 shell 的 $stage 彼此独立；取消时必须按 jobId 通配清理全部半成品目录。
-  if [ -n "$output" ] && [ -d "$output" ]; then rm -rf -- "$output"/.imgzip-"$JOB_ID"-* 2>/dev/null || true; fi
+  # 并发池中每个子 shell 的 $stage 彼此独立；取消时必须按 jobId 通配清理全部半成品目录与 TS 临时文件。
+  local tmp_file
+  if [ -n "$output" ] && [ -d "$output" ]; then
+    rm -rf -- "$output"/.imgzip-"$JOB_ID"-* 2>/dev/null || true
+  fi
+  if [ -f "$job_dir/temps" ]; then
+    while IFS= read -r tmp_file; do
+      [ -n "$tmp_file" ] || continue
+      rm -f -- "$tmp_file" 2>/dev/null || true
+    done < "$job_dir/temps"
+  fi
 }
 cleanup_old_jobs() {
   # 只清理已确认完成（存在 done 标记）且超出最近 20 个的历史目录，绝不触碰运行中或未决目录。
@@ -90,16 +115,21 @@ case_match() {
 
 case "$MODE" in
   probe)
-    ok=true
-    for utility in bash find stat base64 setsid ps awk; do command -v "$utility" >/dev/null 2>&1 || ok=false; done
+    utils_ok=true
+    for utility in bash find stat base64 setsid ps awk; do command -v "$utility" >/dev/null 2>&1 || utils_ok=false; done
+    [ "${BASH_VERSINFO[0]}" -ge 4 ] || utils_ok=false
+    ok="$utils_ok"
     [ -x "$engine" ] || ok=false
-    [ "${BASH_VERSINFO[0]}" -ge 4 ] || ok=false
     "$engine" --version >/dev/null 2>&1 || ok=false
+    ff_ok=false
+    if [ "$utils_ok" = true ]; then
+      if ff_bin=$(resolve_ffmpeg) && "$ff_bin" -version >/dev/null 2>&1; then ff_ok=true; fi
+    fi
     probe_cores=$(nproc 2>/dev/null || printf 1)
     [[ "$probe_cores" =~ ^[0-9]+$ ]] || probe_cores=1
     probe_mem_mb=$(awk '/^MemAvailable/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || printf 0)
     [[ "$probe_mem_mb" =~ ^[0-9]+$ ]] || probe_mem_mb=0
-    printf '{"version":1,"jobId":"%s","type":"probe","connected":true,"nasAvailable":%s,"nasCores":%s,"nasMemoryMb":%s,"message64":"%s"}\n' "$JOB_ID" "$ok" "$probe_cores" "$probe_mem_mb" "$(encode 'SSH connected; engine and required utilities checked')"
+    printf '{"version":1,"jobId":"%s","type":"probe","connected":true,"nasAvailable":%s,"nasFfmpegAvailable":%s,"nasCores":%s,"nasMemoryMb":%s,"message64":"%s"}\n' "$JOB_ID" "$ok" "$ff_ok" "$probe_cores" "$probe_mem_mb" "$(encode 'SSH connected; engine, ffmpeg, and required utilities checked')"
     exit 0;;
   resolve)
     share=$(decode "$SHARE_B64")
@@ -154,7 +184,7 @@ case "$MODE" in
     mkdir -p -- "$job_root" || exit 1
     mkdir -- "$job_dir" || { terminal failed 'Task ID already exists'; exit 0; }
     cleanup_old_jobs
-    for variable in JOB_ID SOURCES_B64 FORMAT QUALITY RESIZE PIXELS MAX_SIZE THREADS LOSSLESS NO_UPSCALE RECURSE COPY_SKIPPED DRY_RUN; do declare -p "$variable" >> "$job_dir/request.sh"; done
+    for variable in JOB_ID SOURCES_B64 TASK_KIND FFMPEG_PATH FORMAT QUALITY RESIZE PIXELS MAX_SIZE THREADS LOSSLESS NO_UPSCALE RECURSE COPY_SKIPPED DRY_RUN; do declare -p "$variable" >> "$job_dir/request.sh"; done
     printf '%s' "$SCRIPT_B64" | base64 -d > "$job_dir/runner.sh" || exit 1
     : > "$job_dir/events.jsonl"
     # Each task has its own session/process group. The SSH connection is just a reader.
@@ -187,7 +217,6 @@ trap cancelled TERM INT
 printf '%s %s\n' "$$" "$(awk '{print $22}' /proc/$$/stat)" > "$job_dir/process"
 [ "$DRY_RUN" != true ] || dry=true
 event phase preparing '' 'Building NAS file manifest'
-if [ ! -x "$engine" ] && [ "$dry" != true ]; then terminal failed 'caesiumclt is missing; run the existing -Setup command'; exit 0; fi
 sources=()
 while IFS= read -r line; do [ -z "$line" ] || sources+=("$(decode "$line")"); done <<< "$SOURCES_B64"
 if [ "${#sources[@]}" -eq 0 ]; then terminal failed 'No input paths'; exit 0; fi
@@ -195,9 +224,117 @@ source_root="${sources[0]%/}"
 if [ ! -d "$source_root" ]; then source_root=$(dirname -- "$source_root"); fi
 if [ "${#sources[@]}" -gt 1 ]; then
   for source_path in "${sources[@]}"; do
-    if [ ! -f "$source_path" ] || [ "$(dirname -- "$source_path")" != "$source_root" ]; then terminal failed 'Select images from one directory'; exit 0; fi
+    if [ ! -f "$source_path" ] || [ "$(dirname -- "$source_path")" != "$source_root" ]; then terminal failed 'Select files from one directory'; exit 0; fi
   done
 fi
+if [ "$TASK_KIND" = remux-ts ]; then
+  if [ "$source_root" = / ]; then terminal failed 'Select a subfolder instead of the filesystem root'; exit 0; fi
+  ts_files=()
+  include_ts() {
+    local file="$1" lower target
+    if [ -L "$file" ]; then return; fi
+    lower=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+      *.ts)
+        target="${file%.*}.mp4"
+        if case_match "$target" >/dev/null; then
+          skipped=$((skipped + 1))
+        else
+          ts_files+=("$file")
+        fi;;
+    esac
+  }
+  for source_path in "${sources[@]}"; do
+    if [ -L "$source_path" ]; then continue; fi
+    if [ -d "$source_path" ]; then
+      depth=(); [ "$RECURSE" = true ] || depth=(-maxdepth 1)
+      if ! find -P "$source_path" "${depth[@]}" \( -type f -o -type l \) -print0 > "$job_dir/scan"; then
+        terminal failed 'Cannot enumerate source directory'; exit 0
+      fi
+      while IFS= read -r -d '' file; do include_ts "$file"; done < "$job_dir/scan"
+    elif [ -f "$source_path" ]; then include_ts "$source_path"
+    else terminal failed 'Source path does not exist'; exit 0; fi
+  done
+  total=${#ts_files[@]}
+  output="$source_root"
+  event manifest ready
+  if [ -f "$job_dir/cancel" ]; then cancelled; fi
+  if [ "$dry" = true ]; then terminal dryRun 'Manifest validated; no output created'; exit 0; fi
+  if [ "$total" -eq 0 ] && [ "$skipped" -eq 0 ]; then terminal empty 'No TS videos found'; exit 0; fi
+  if [ "$total" -eq 0 ]; then terminal succeeded '目标 MP4 均已存在，已全部跳过。'; exit 0; fi
+  if ! ffmpeg_bin=$(resolve_ffmpeg) || ! "$ffmpeg_bin" -version >/dev/null 2>&1; then
+    terminal failed 'NAS 未检测到可用的 ffmpeg，请先在 NAS 安装 ffmpeg 并加入 PATH'; exit 0
+  fi
+  run_ffmpeg_cmd() {
+    local src="$1" tmp="$2" use_bsf="$3" log="$4" ff_pid rc
+    local args=(-hide_banner -loglevel error -nostdin -y -i "$src" -c copy)
+    if [ "$use_bsf" = true ]; then args+=(-bsf:a aac_adtstoasc); fi
+    args+=(-movflags +faststart -f mp4 "$tmp")
+    if command -v nice >/dev/null 2>&1; then
+      nice -n 10 "$ffmpeg_bin" "${args[@]}" >"$log" 2>&1 &
+    else
+      "$ffmpeg_bin" "${args[@]}" >"$log" 2>&1 &
+    fi
+    ff_pid=$!
+    wait "$ff_pid"
+    rc=$?
+    return "$rc"
+  }
+  for index in "${!ts_files[@]}"; do
+    [ ! -f "$job_dir/cancel" ] || cancelled
+    file="${ts_files[$index]}"
+    target="${file%.*}.mp4"
+    if case_match "$target" >/dev/null; then
+      skipped=$((skipped + 1)); completed=$((completed + 1))
+      event file skipped "$file" '' "$index" 0 0
+      continue
+    fi
+    tmp="$(dirname -- "$file")/.imgzip-$JOB_ID-$index.tmp.mp4"
+    log="$job_dir/file-$index.log"
+    printf '%s\n' "$tmp" >> "$job_dir/temps"
+    rm -f -- "$tmp"
+    size_before=$(stat -c%s -- "$file" 2>/dev/null || printf 0)
+    run_ffmpeg_cmd "$file" "$tmp" true "$log"
+    rc=$?
+    [ ! -f "$job_dir/cancel" ] || cancelled
+    if [ "$rc" -ne 0 ] && grep -Eiq 'aac_adtstoasc|bitstream filter|Error initializing output stream|Invalid data found|Could not find tag|bsf' "$log" 2>/dev/null; then
+      rm -f -- "$tmp"
+      run_ffmpeg_cmd "$file" "$tmp" false "$log"
+      rc=$?
+      [ ! -f "$job_dir/cancel" ] || cancelled
+    fi
+    if [ "$rc" -eq 0 ] && [ -s "$tmp" ]; then
+      if case_match "$target" >/dev/null; then
+        rm -f -- "$tmp"
+        skipped=$((skipped + 1)); completed=$((completed + 1))
+        event file skipped "$file" '' "$index" 0 0
+      elif ln -- "$tmp" "$target" 2>/dev/null; then
+        rm -f -- "$tmp"
+        size_after=$(stat -c%s -- "$target" 2>/dev/null || printf 0)
+        succeeded=$((succeeded + 1)); before=$((before + size_before)); after=$((after + size_after)); completed=$((completed + 1))
+        event file succeeded "$file" '' "$index" "$size_before" "$size_after"
+      elif mv -n -- "$tmp" "$target" 2>/dev/null && [ -s "$target" ] && [ ! -e "$tmp" ]; then
+        size_after=$(stat -c%s -- "$target" 2>/dev/null || printf 0)
+        succeeded=$((succeeded + 1)); before=$((before + size_before)); after=$((after + size_after)); completed=$((completed + 1))
+        event file succeeded "$file" '' "$index" "$size_before" "$size_after"
+      else
+        rm -f -- "$tmp"
+        failed=$((failed + 1)); completed=$((completed + 1))
+        event file failed "$file" 'Cannot safely publish MP4 output' "$index" "$size_before" 0
+      fi
+    else
+      rm -f -- "$tmp"
+      err_text=$(tail -c 800 "$log" 2>/dev/null | tr '\n' ' ')
+      failed=$((failed + 1)); completed=$((completed + 1))
+      event file failed "$file" "ffmpeg exit=$rc; $err_text" "$index" "$size_before" 0
+    fi
+  done
+  if [ "$failed" -eq 0 ]; then terminal succeeded
+  elif [ "$succeeded" -gt 0 ]; then terminal partial
+  else terminal failed; fi
+  exit 0
+fi
+if [ ! -x "$engine" ] && [ "$dry" != true ]; then terminal failed 'caesiumclt is missing; run the existing -Setup command'; exit 0; fi
 files=()
 copy_files=()
 is_animated_webp() {

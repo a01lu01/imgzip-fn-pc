@@ -16,11 +16,17 @@ if (args.Contains("bash") && args.Contains("-s"))
     {
         if (args.Any(a => a.EndsWith("@authfail"))) { Console.Error.WriteLine("Permission denied (publickey)."); return 255; }
         if (args.Any(a => a.EndsWith("@offline"))) { Console.Error.WriteLine("ssh: connect to host nas port 22: Connection timed out"); return 255; }
-        Emit(new { version = 1, jobId = id, type = "probe", connected = true, nasAvailable = !args.Any(a => a.EndsWith("@missing")) });
+        Emit(new
+        {
+            version = 1, jobId = id, type = "probe", connected = true,
+            nasAvailable = !args.Any(a => a.EndsWith("@missing")),
+            nasFfmpegAvailable = !args.Any(a => a.EndsWith("@missing-ffmpeg"))
+        });
         return 0;
     }
     if (mode == "resolve") { Emit(new { version = 1, jobId = id, type = "resolved", path64 = Encode("/vol1/photo") }); return 0; }
-    var remoteOutput = "/vol1/photo/trip_compressed";
+    var taskKind = variables.TryGetValue("TASK_KIND", out var kind) ? kind : "image";
+    var remoteOutput = taskKind == "remux-ts" ? "/vol1/photo/trip" : "/vol1/photo/trip_compressed";
     if (mode == "cancel") { Emit(new { version = 1, jobId = id, type = "finished", state = "unknown", message64 = Encode("Remote termination not confirmed") }); return 0; }
     if (mode == "launch")
     {
@@ -30,6 +36,44 @@ if (args.Contains("bash") && args.Contains("-s"))
         Emit(new { version = 1, jobId = id, type = "file", state = "succeeded", index = 0, total = 1, completed = 1, succeeded = 1, beforeBytes = 100, afterBytes = 50, path64 = Encode(path), output64 = Encode(remoteOutput) });
     }
     Emit(new { version = 1, jobId = id, type = "finished", state = "succeeded", total = 1, completed = 1, succeeded = 1, beforeBytes = 100, afterBytes = 50, output64 = Encode(remoteOutput) });
+    return 0;
+}
+
+// Deterministic ffmpeg fixture for remux-ts execution-layer tests.
+if (args.SequenceEqual(["-version"])) { Console.WriteLine("ffmpeg fixture 8.1"); return 0; }
+if (args.Contains("-c") && args.Contains("copy") && args.Contains("-f") && args.Contains("mp4"))
+{
+    if (!args.Contains("-hide_banner") || !args.Contains("-nostdin") || !args.Contains("-movflags") || !args.Contains("+faststart"))
+    {
+        Console.Error.WriteLine("Missing required ffmpeg flags.");
+        return 20;
+    }
+    var inputIndex = Array.IndexOf(args, "-i");
+    if (inputIndex < 0 || inputIndex + 1 >= args.Length) { Console.Error.WriteLine("Missing -i input."); return 21; }
+    var input = args[inputIndex + 1];
+    var outputFile = args[^1];
+    if (!File.Exists(input)) { Console.Error.WriteLine($"Missing input: {input}"); return 22; }
+    var name = Path.GetFileName(input);
+    var hasAacBsf = args.Contains("-bsf:a") && args.Contains("aac_adtstoasc");
+    if (name.StartsWith("slow", StringComparison.OrdinalIgnoreCase))
+    {
+        await File.WriteAllTextAsync(outputFile, "partial-ts-remux");
+        await Task.Delay(TimeSpan.FromSeconds(20));
+    }
+    if (name.StartsWith("nonaac", StringComparison.OrdinalIgnoreCase) && hasAacBsf)
+    {
+        await File.WriteAllTextAsync(outputFile, "broken-bsf");
+        Console.Error.WriteLine("Error initializing bitstream filter aac_adtstoasc for non-AAC stream");
+        return 1;
+    }
+    if (name.StartsWith("fail", StringComparison.OrdinalIgnoreCase))
+    {
+        await File.WriteAllTextAsync(outputFile, "corrupt-half");
+        Console.Error.WriteLine($"Corrupt ts packet fixture: {input}");
+        return 1;
+    }
+    var payload = hasAacBsf ? "mp4-with-aac-bsf" : "mp4-without-aac-bsf";
+    await File.WriteAllTextAsync(outputFile, payload);
     return 0;
 }
 

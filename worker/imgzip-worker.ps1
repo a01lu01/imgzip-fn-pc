@@ -82,6 +82,10 @@ function Decode-RemoteEvent {
                 $cache = ConvertFrom-Json ([IO.File]::ReadAllText($cachePath))
                 foreach ($mapping in ($cache.PSObject.Properties | Sort-Object { ([string]$_.Value).Length } -Descending)) {
                     $prefix = ([string]$mapping.Value).TrimEnd('/')
+                    if ($event.output.Equals($prefix, [StringComparison]::Ordinal)) {
+                        $event.openOutput = '\\' + ($mapping.Name -replace '/', '\')
+                        break
+                    }
                     if ($event.output.StartsWith($prefix + '/', [StringComparison]::Ordinal)) {
                         $event.openOutput = '\\' + ($mapping.Name -replace '/', '\') + ($event.output.Substring($prefix.Length) -replace '/', '\')
                         break
@@ -182,6 +186,52 @@ function Get-NativeArgs {
     }
     return ,$a
 }
+function Get-TaskKind {
+    $o = $request.options
+    if ($o -and $o.PSObject.Properties['taskKind'] -and $o.taskKind) { return [string]$o.taskKind }
+    return 'image'
+}
+function Resolve-FfmpegPath {
+    if ($request.PSObject.Properties['ffmpegPath'] -and -not [string]::IsNullOrWhiteSpace([string]$request.ffmpegPath)) {
+        $explicit = [string]$request.ffmpegPath
+        if (Test-Path -LiteralPath $explicit -PathType Leaf) { return $explicit }
+        $cmd = Get-Command $explicit -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+        return $null
+    }
+    $found = Get-Command 'ffmpeg' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found -and $found.Source) { return [string]$found.Source }
+    if ($env:OS -eq 'Windows_NT') {
+        $dirs = @()
+        foreach ($scope in @('User','Machine')) {
+            try {
+                $raw = [Environment]::GetEnvironmentVariable('Path', $scope)
+                if ($raw) { $dirs += ($raw -split ';') }
+            } catch { }
+        }
+        foreach ($dir in $dirs) {
+            $trimmed = $dir.Trim().Trim('"')
+            if (-not $trimmed) { continue }
+            foreach ($name in @('ffmpeg.exe','ffmpeg.cmd','ffmpeg.bat')) {
+                $candidate = Join-Path $trimmed $name
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+        }
+    }
+    return $null
+}
+function Test-FfmpegAvailable([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $probe = $null
+    try {
+        $probe = Start-Child $Path @('-version')
+        $probeOutput = $probe.StandardOutput.ReadToEndAsync(); $probeError = $probe.StandardError.ReadToEndAsync()
+        if (-not $probe.WaitForExit(10000)) { Stop-Engine $probe; return $false }
+        $null = $probeOutput.GetAwaiter().GetResult(); $null = $probeError.GetAwaiter().GetResult()
+        return $probe.ExitCode -eq 0
+    } catch { return $false }
+    finally { if ($probe) { $probe.Dispose() } }
+}
 function Check-Request {
     if ($request.version -ne 1 -or $request.jobId -notmatch '^[a-f0-9]{32}$') { throw 'Unsupported request version or invalid task ID.' }
     if ($request.operation -notin @('run','resolve','probe','cancel','inspect')) { throw 'Unknown worker operation.' }
@@ -189,9 +239,13 @@ function Check-Request {
     if (-not [IO.Path]::IsPathRooted($request.stateDirectory)) { throw 'State directory must be absolute.' }
     if ($request.operation -ne 'run') { return }
     $o = $request.options
-    if ($o.format -notin @('keep','jpeg','webp','png') -or $o.resize -notin @('none','long','short','width','height')) { throw 'Invalid format or resize mode.' }
-    if ((-not $o.lossless -and ($o.quality -lt 0 -or $o.quality -gt 100 -or $o.maxSize -lt 0)) -or ($o.resize -ne 'none' -and $o.pixels -lt 1) -or $o.threads -lt 1 -or $o.threads -gt 64) { throw 'Compression options are outside supported bounds.' }
+    $kind = Get-TaskKind
+    if ($kind -notin @('image','remux-ts')) { throw 'Unknown task kind.' }
+    if ($o.threads -lt 1 -or $o.threads -gt 64) { throw 'Compression options are outside supported bounds.' }
     if (@($request.sources).Count -eq 0) { throw 'No input paths.' }
+    if ($kind -eq 'remux-ts') { return }
+    if ($o.format -notin @('keep','jpeg','webp','png') -or $o.resize -notin @('none','long','short','width','height')) { throw 'Invalid format or resize mode.' }
+    if ((-not $o.lossless -and ($o.quality -lt 0 -or $o.quality -gt 100 -or $o.maxSize -lt 0)) -or ($o.resize -ne 'none' -and $o.pixels -lt 1)) { throw 'Compression options are outside supported bounds.' }
 }
 function Select-LocalSources {
     $sources = @($request.sources | ForEach-Object { Resolve-WindowsPath $_ } | Select-Object -Unique)
@@ -523,6 +577,132 @@ function Run-Local {
     Emit $counts
 }
 
+function Invoke-FfmpegRemux {
+    param([string]$Ffmpeg, [string]$InputPath, [string]$TempPath, [bool]$UseAacBsf)
+    $args = @('-hide_banner','-loglevel','error','-nostdin','-y','-i',$InputPath,'-c','copy')
+    if ($UseAacBsf) { $args += @('-bsf:a','aac_adtstoasc') }
+    $args += @('-movflags','+faststart','-f','mp4',$TempPath)
+    $process = Start-Child $Ffmpeg $args
+    $outTask = $process.StandardOutput.ReadToEndAsync(); $errTask = $process.StandardError.ReadToEndAsync()
+    $cancelled = $false
+    try {
+        while (-not $process.WaitForExit(150)) {
+            if (Test-Path -LiteralPath $cancelFile) { Stop-Engine $process; $cancelled = $true; break }
+        }
+        if ($cancelled -or (Test-Path -LiteralPath $cancelFile)) {
+            return @{ cancelled = $true; exitCode = -1; stderr = '' }
+        }
+        $stdout = $outTask.GetAwaiter().GetResult()
+        $stderr = $errTask.GetAwaiter().GetResult()
+        return @{ cancelled = $false; exitCode = $process.ExitCode; stderr = ($stderr + ' ' + $stdout).Trim() }
+    } finally {
+        if (-not $process.HasExited) { Stop-Engine $process }
+        $process.Dispose()
+    }
+}
+function Remove-TempFileSafe([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    for ($cleanAttempt = 0; $cleanAttempt -lt 3; $cleanAttempt++) {
+        try {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($cleanAttempt -eq 2) { [Console]::Error.WriteLine("Cannot remove temporary file '$Path': $($_.Exception.Message)") }
+            else { Start-Sleep -Milliseconds 100 }
+        }
+    }
+}
+function Run-LocalRemuxTs {
+    $sources = Select-LocalSources
+    $sourceRoot = if (Test-Path -LiteralPath $sources[0] -PathType Container) { $sources[0].TrimEnd([IO.Path]::DirectorySeparatorChar) } else { [IO.Path]::GetDirectoryName($sources[0]) }
+    if (-not $sourceRoot -or $sourceRoot -eq [IO.Path]::GetPathRoot($sources[0]).TrimEnd([IO.Path]::DirectorySeparatorChar)) { throw 'Select a subfolder instead of the drive root.' }
+    Emit @{type='phase';state='preparing';message='正在扫描 TS 视频文件'}
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    $skippedCount = 0
+    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+    foreach ($source in $sources) { $pending.Push($source) }
+    while ($pending.Count -gt 0) {
+        if (Test-Path -LiteralPath $cancelFile) { break }
+        $path = $pending.Pop()
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($item.PSIsContainer) {
+            foreach ($child in Get-ChildItem -LiteralPath $path -Force) {
+                if (-not $child.PSIsContainer -or $request.options.recurse) { $pending.Push($child.FullName) }
+            }
+        } elseif ($item.Extension.Equals('.ts', [StringComparison]::OrdinalIgnoreCase)) {
+            $target = [IO.Path]::ChangeExtension($item.FullName, '.mp4')
+            if (Test-Path -LiteralPath $target) { $skippedCount++ }
+            else { $files.Add(@{path=$item.FullName;target=$target;size=[long]$item.Length}) }
+        }
+    }
+    $ordered = @($files.ToArray() | Sort-Object { $_.path })
+    $total = $ordered.Count
+    $counts = @{total=$total;completed=0;succeeded=0;failed=0;skipped=$skippedCount;copyTotal=0;copyCompleted=0;copied=0;copyFailed=0;copiedBytes=[long]0;beforeBytes=[long]0;afterBytes=[long]0;output=$sourceRoot;dryRun=[bool]$request.options.dryRun}
+    $script:localCounts = $counts
+    $manifest = $counts.Clone(); $manifest.type='manifest'; $manifest.state='ready'; Emit $manifest
+    if (Test-Path -LiteralPath $cancelFile) { $counts.type='finished';$counts.state='cancelled';Emit $counts;return }
+    if ($request.options.dryRun) { $counts.type='finished';$counts.state='dryRun';Emit $counts;return }
+    if ($total -eq 0 -and $skippedCount -eq 0) { $counts.type='finished';$counts.state='empty';Emit $counts;return }
+    if ($total -eq 0) { $counts.type='finished';$counts.state='succeeded';$counts.message='目标 MP4 均已存在，已全部跳过。';Emit $counts;return }
+    $ffmpeg = Resolve-FfmpegPath
+    if (-not (Test-FfmpegAvailable $ffmpeg)) { throw '未在系统 PATH 找到可用的 ffmpeg，请先安装并确认 ffmpeg 在 PATH 中。' }
+
+    $wasCancelled = $false
+    for ($i = 0; $i -lt $total; $i++) {
+        if (Test-Path -LiteralPath $cancelFile) { $wasCancelled = $true; break }
+        $entry = $ordered[$i]
+        $src = [string]$entry.path
+        $target = [string]$entry.target
+        if (Test-Path -LiteralPath $target) {
+            $counts.skipped++; $counts.completed++
+            $event = $counts.Clone(); $event.type='file'; $event.state='skipped'; $event.index=$i; $event.path=$src; $event.beforeBytes=0; $event.afterBytes=0
+            Emit $event
+            continue
+        }
+        $tmp = Join-Path ([IO.Path]::GetDirectoryName($src)) ('.imgzip-' + $request.jobId + '-' + $i + '.tmp.mp4')
+        Remove-TempFileSafe $tmp
+        try {
+            $res = Invoke-FfmpegRemux $ffmpeg $src $tmp $true
+            if ($res.cancelled) { $wasCancelled = $true; break }
+            if ($res.exitCode -ne 0 -and $res.stderr -match '(?i)(aac_adtstoasc|bitstream filter|Error initializing output stream|Invalid data found|Could not find tag|bsf)') {
+                Remove-TempFileSafe $tmp
+                $res = Invoke-FfmpegRemux $ffmpeg $src $tmp $false
+                if ($res.cancelled) { $wasCancelled = $true; break }
+            }
+            if ($res.exitCode -eq 0 -and (Test-Path -LiteralPath $tmp -PathType Leaf) -and (Get-Item -LiteralPath $tmp).Length -gt 0) {
+                if (Test-Path -LiteralPath $target) {
+                    Remove-TempFileSafe $tmp
+                    $counts.skipped++; $counts.completed++
+                    $event = $counts.Clone(); $event.type='file'; $event.state='skipped'; $event.index=$i; $event.path=$src; $event.beforeBytes=0; $event.afterBytes=0
+                    Emit $event
+                } else {
+                    [IO.File]::Move($tmp, $target)
+                    $outSize = (Get-Item -LiteralPath $target).Length
+                    $counts.succeeded++; $counts.completed++; $counts.beforeBytes += [long]$entry.size; $counts.afterBytes += $outSize
+                    $event = $counts.Clone(); $event.type='file'; $event.state='succeeded'; $event.index=$i; $event.path=$src; $event.beforeBytes=[long]$entry.size; $event.afterBytes=$outSize
+                    Emit $event
+                }
+            } else {
+                $failure = if ($res.stderr) { "ffmpeg exit=$($res.exitCode): $($res.stderr)" } else { "ffmpeg 未生成有效 MP4 输出 (exit=$($res.exitCode))" }
+                if ($failure.Length -gt 2000) { $failure = $failure.Substring(0, 2000) }
+                $counts.failed++; $counts.completed++
+                $event = $counts.Clone(); $event.type='file'; $event.state='failed'; $event.index=$i; $event.path=$src; $event.message=$failure; $event.beforeBytes=0; $event.afterBytes=0
+                Emit $event
+            }
+        } catch {
+            $counts.failed++; $counts.completed++
+            $event = $counts.Clone(); $event.type='file'; $event.state='failed'; $event.index=$i; $event.path=$src; $event.message=$_.Exception.Message; $event.beforeBytes=0; $event.afterBytes=0
+            Emit $event
+        } finally {
+            Remove-TempFileSafe $tmp
+        }
+    }
+    $counts.type = 'finished'
+    $counts.state = if ($wasCancelled -or (Test-Path -LiteralPath $cancelFile)) { 'cancelled' } elseif ($counts.failed -eq 0) { 'succeeded' } elseif ($counts.succeeded -gt 0) { 'partial' } else { 'failed' }
+    Emit $counts
+}
+
 try {
     $line = [Console]::In.ReadLine()
     if (-not $line) { throw 'Expected one JSON request on stdin.' }
@@ -542,7 +722,8 @@ try {
                     $available=$probe.ExitCode -eq 0
                 } finally { $probe.Dispose() }
             }
-            Emit @{type='probe';pcAvailable=$available}
+            $ffmpegAvailable = Test-FfmpegAvailable (Resolve-FfmpegPath)
+            Emit @{type='probe';pcAvailable=$available;pcFfmpegAvailable=$ffmpegAvailable}
         }
         else { foreach ($event in (Invoke-Remote 'probe')) { Emit $event } }
     } elseif ($request.operation -eq 'resolve') {
@@ -605,17 +786,22 @@ try {
         $workerStartedAt = ''
         try { $workerStartedAt = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('O', [System.Globalization.CultureInfo]::InvariantCulture) } catch { }
         try { [IO.File]::WriteAllText($workerPidFile, (ConvertTo-Json -InputObject @{pid=$PID;startedAt=$workerStartedAt} -Compress), $utf8) } catch { }
-        if ($request.engine -eq 'pc') { Run-Local }
+        if ($request.engine -eq 'pc') {
+            if ((Get-TaskKind) -eq 'remux-ts') { Run-LocalRemuxTs } else { Run-Local }
+        }
         else {
             Emit @{type='phase';state='preparing';message='正在解析 NAS 共享路径'}
             $paths=Resolve-NasSources
-            if (Test-Path -LiteralPath $cancelFile) { Finish 'cancelled' '已取消，未启动 NAS 压缩任务。'; exit 0 }
+            if (Test-Path -LiteralPath $cancelFile) { Finish 'cancelled' '已取消，未启动 NAS 任务。'; exit 0 }
             $o=$request.options
-            $variables=@{SOURCES_B64=(($paths | ForEach-Object { B64 $_ }) -join "`n");FORMAT=$o.format;QUALITY=$o.quality;RESIZE=$o.resize;PIXELS=$o.pixels;MAX_SIZE=$o.maxSize;THREADS=$o.threads}
+            $variables=@{SOURCES_B64=(($paths | ForEach-Object { B64 $_ }) -join "`n");TASK_KIND=(Get-TaskKind);FORMAT=$o.format;QUALITY=$o.quality;RESIZE=$o.resize;PIXELS=$o.pixels;MAX_SIZE=$o.maxSize;THREADS=$o.threads}
+            if ($request.PSObject.Properties['ffmpegPath'] -and -not [string]::IsNullOrWhiteSpace([string]$request.ffmpegPath)) {
+                $variables.FFMPEG_PATH = [string]$request.ffmpegPath
+            }
             foreach ($pair in @(@('LOSSLESS','lossless'),@('NO_UPSCALE','noUpscale'),@('RECURSE','recurse'),@('COPY_SKIPPED','copySkippedFiles'),@('DRY_RUN','dryRun'))) { $variables[$pair[0]]=([bool]$o.($pair[1])).ToString().ToLowerInvariant() }
             $remoteMayBeRunning=$true
             [IO.File]::WriteAllText((Join-Path $jobDirectory 'nas-launched'),'launching',$utf8)
-            if (Test-Path -LiteralPath $cancelFile) { Finish 'cancelled' '已取消，未启动 NAS 压缩任务。'; exit 0 }
+            if (Test-Path -LiteralPath $cancelFile) { Finish 'cancelled' '已取消，未启动 NAS 任务。'; exit 0 }
             Invoke-Remote 'launch' $variables -Stream
         }
     }

@@ -10,6 +10,7 @@ mkdir -p "$tmp/home/bin" "$tmp/home/.cache/imgzip/jobs"
 cat > "$tmp/home/bin/caesiumclt" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "${1:-}" = "--version" ]; then echo "caesiumclt fixture"; exit 0; fi
 out=''
 src=''
 while [ "$#" -gt 0 ]; do
@@ -22,6 +23,10 @@ done
 : > "$out/$(basename -- "$src")"
 EOF
 chmod +x "$tmp/home/bin/caesiumclt"
+if ! command -v setsid >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nexec "$@"\n' > "$tmp/home/bin/setsid"
+  chmod +x "$tmp/home/bin/setsid"
+fi
 
 run_worker() {
   local source=$1 recurse=$2 copy=$3 dry=$4 id=$5
@@ -173,3 +178,100 @@ for f in anim.gif anim.webp anim.png; do
   cmp -s "$anim_copy/$f" "${anim_copy}_compressed/$f" || { echo "FAIL nas animated image altered: $f" >&2; exit 1; }
 done
 echo 'PASS nas-worker animated image skip and copy'
+
+# 验证 NAS 端 ffmpeg 探测隔离（nasFfmpegAvailable 与 nasAvailable 独立）及 remux-ts 执行、非 AAC 回退、大小写去重跳过与清理
+fake_ffmpeg="$tmp/home/bin/fake-ffmpeg"
+cat > "$fake_ffmpeg" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "-version" ]; then echo "ffmpeg nas fixture 8.1"; exit 0; fi
+has_nostdin=false; has_copy=false; has_faststart=false; has_mp4=false; has_bsf=false
+input=''; out=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -nostdin) has_nostdin=true; shift;;
+    -c) [ "${2:-}" = copy ] && has_copy=true; shift 2;;
+    -movflags) [ "${2:-}" = "+faststart" ] && has_faststart=true; shift 2;;
+    -f) [ "${2:-}" = mp4 ] && has_mp4=true; shift 2;;
+    -bsf:a) [ "${2:-}" = aac_adtstoasc ] && has_bsf=true; shift 2;;
+    -i) input="$2"; shift 2;;
+    -hide_banner|-y) shift;;
+    -loglevel) shift 2;;
+    *) out="$1"; shift;;
+  esac
+done
+if [ "$has_nostdin" != true ] || [ "$has_copy" != true ] || [ "$has_faststart" != true ] || [ "$has_mp4" != true ]; then
+  echo 'Missing required ffmpeg flags' >&2
+  exit 20
+fi
+if [ ! -f "$input" ] || [ -z "$out" ]; then
+  echo 'Missing input or output path' >&2
+  exit 21
+fi
+base=$(basename -- "$input")
+if [[ "$base" == nonaac* ]] && [ "$has_bsf" = true ]; then
+  printf 'broken-bsf' > "$out"
+  echo 'Error initializing bitstream filter aac_adtstoasc' >&2
+  exit 1
+fi
+if [[ "$base" == fail* ]]; then
+  printf 'corrupt-half' > "$out"
+  echo 'Corrupt ts packet fixture' >&2
+  exit 1
+fi
+if [ "$has_bsf" = true ]; then printf 'nas-mp4-bsf' > "$out"; else printf 'nas-mp4-nobsf' > "$out"; fi
+EOF
+chmod +x "$fake_ffmpeg"
+
+probe_ff_ok=$(PATH="$tmp/home/bin:$PATH" HOME="$tmp/home" IMGZIP_FFMPEG="$fake_ffmpeg" MODE=probe JOB_ID=00000000000000000000000000000020 bash "$worker")
+echo "$probe_ff_ok" | grep -q '"nasAvailable":true' && echo "$probe_ff_ok" | grep -q '"nasFfmpegAvailable":true' || { echo "FAIL nas probe with ffmpeg: $probe_ff_ok" >&2; exit 1; }
+probe_ff_miss=$(PATH="$tmp/home/bin:$PATH" HOME="$tmp/home" IMGZIP_FFMPEG="$tmp/no-such-ffmpeg" MODE=probe JOB_ID=00000000000000000000000000000021 bash "$worker")
+echo "$probe_ff_miss" | grep -q '"nasAvailable":true' && echo "$probe_ff_miss" | grep -q '"nasFfmpegAvailable":false' || { echo "FAIL nas probe without ffmpeg: $probe_ff_miss" >&2; exit 1; }
+echo 'PASS nas-worker isolated ffmpeg probe'
+
+run_remux() {
+  local source=$1 recurse=$2 dry=$3 id=$4 ff=$5
+  local job="$tmp/home/.cache/imgzip/jobs/$id"
+  mkdir -p "$job"
+  local source_b64
+  source_b64=$(printf '%s' "$source" | base64 | tr -d '\r\n')
+  HOME="$tmp/home" IMGZIP_FFMPEG="$ff" MODE=execute JOB_ID="$id" SOURCES_B64="$source_b64" TASK_KIND=remux-ts \
+    FORMAT=keep QUALITY=90 RESIZE=none PIXELS=0 MAX_SIZE=0 THREADS=1 LOSSLESS=false NO_UPSCALE=true \
+    RECURSE="$recurse" COPY_SKIPPED=false DRY_RUN="$dry" bash "$worker" >"$job/out.events" 2>"$job/err.log"
+}
+
+remux_dir="$tmp/nas-remux"
+mkdir -p "$remux_dir/sub"
+printf 'ts1' > "$remux_dir/ok.ts"
+printf 'ts2' > "$remux_dir/exist.ts"
+printf 'keep-existing' > "$remux_dir/Exist.MP4"
+printf 'ts3' > "$remux_dir/nonaac.ts"
+printf 'ts4' > "$remux_dir/fail.ts"
+printf 'ts5' > "$remux_dir/sub/nested.ts"
+run_remux "$remux_dir" false false 00000000000000000000000000000022 "$fake_ffmpeg"
+ev_file="$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000022/out.events"
+grep -q '"state":"partial"' "$ev_file" && grep -q '"total":3' "$ev_file" && grep -q '"succeeded":2' "$ev_file" && grep -q '"failed":1' "$ev_file" && grep -q '"skipped":1' "$ev_file" || { echo "FAIL nas remux counts" >&2; cat "$ev_file" >&2; exit 1; }
+[ "$(cat "$remux_dir/ok.mp4")" = 'nas-mp4-bsf' ] || { echo 'FAIL nas ok.mp4 content' >&2; exit 1; }
+[ "$(cat "$remux_dir/nonaac.mp4")" = 'nas-mp4-nobsf' ] || { echo 'FAIL nas nonaac.mp4 fallback' >&2; exit 1; }
+[ "$(cat "$remux_dir/Exist.MP4")" = 'keep-existing' ] || { echo 'FAIL nas existing MP4 overwritten' >&2; exit 1; }
+[ ! -e "$remux_dir/fail.mp4" ] && [ ! -e "$remux_dir/sub/nested.mp4" ] || { echo 'FAIL nas fail.mp4 or non-recursive nested.mp4 created' >&2; exit 1; }
+[ -z "$(find "$remux_dir" -name '.imgzip-*.tmp.mp4')" ] || { echo 'FAIL nas leaked .tmp.mp4' >&2; exit 1; }
+
+# 递归 + 缺 ffmpeg + dryRun 检查
+run_remux "$remux_dir" true true 00000000000000000000000000000023 "$tmp/no-such-ffmpeg"
+grep -q '"state":"dryRun"' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000023/out.events" || { echo 'FAIL nas remux dryRun' >&2; exit 1; }
+[ ! -e "$remux_dir/sub/nested.mp4" ] || { echo 'FAIL nas remux dryRun wrote mp4' >&2; exit 1; }
+
+run_remux "$remux_dir" true false 00000000000000000000000000000024 "$tmp/no-such-ffmpeg"
+grep -q '"state":"failed"' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000024/out.events" || { echo 'FAIL nas remux missing ffmpeg did not fail' >&2; exit 1; }
+
+run_remux "$remux_dir" true false 00000000000000000000000000000025 "$fake_ffmpeg"
+[ "$(cat "$remux_dir/sub/nested.mp4")" = 'nas-mp4-bsf' ] || { echo 'FAIL nas recursive remux missed nested.ts' >&2; exit 1; }
+
+all_skip="$tmp/nas-remux-skip"
+mkdir -p "$all_skip"
+printf 'ts' > "$all_skip/done.ts"
+printf 'mp4' > "$all_skip/done.mp4"
+run_remux "$all_skip" false false 00000000000000000000000000000026 "$fake_ffmpeg"
+grep -q '"state":"succeeded"' "$tmp/home/.cache/imgzip/jobs/00000000000000000000000000000026/out.events" || { echo 'FAIL nas remux all-skipped' >&2; exit 1; }
+echo 'PASS nas-worker remux-ts execution, fallback, skip, dryRun, and cleanup'
