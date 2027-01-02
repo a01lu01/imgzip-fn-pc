@@ -2,9 +2,46 @@
 
 记录日期：2026-12-03（2026-12-26 合并第二轮代码审查）
 基线版本：`0.5.0`（`ff611a1`，`build/test.ps1` 74 组 C# + 5 组 NAS Bash 通过）
-当前状态：6 批共 25 项待办全部修复并已升至 0.5.1 发版。
+当前状态：0.5.1 对应的 25 项待办已全部完成发版；0.5.2 待办进行中（TS 封装的 Core 地基与 PC/NAS 执行层已于 `a0dc000`、`9a55098` 提交，剩余图片文件头魔数识别、WinUI 界面联动、右键菜单统一与发版打包）。
 
 ---
+
+## 零、0.5.2 新待办（0.5.1 发版后新发现）
+
+- [x] **按文件头魔数识别真实图片格式（修复假 `.jpg` 真 PNG 未转码及伪装后缀动图绕过检测）**
+  - **记录日期**：2027-01-02
+  - **现象与实测**：来源文件实际为 PNG（文件头 `89 50 4E 47 0D 0A 1A 0A`，`3649 × 5473`，17.25 MB），但扩展名被改成了 `.jpg`。使用「收藏 JPEG」预设（q90 / 长边 4000）压缩后产出仍为 PNG（`2667 × 4000`，5.32 MB），远大于平常约 1 MB 的 JPEG 体积；同参数显式传 `--format jpeg` 给 `caesiumclt` 实测仅 **1.18 MB**（-93.1%，真实 JPEG `FF D8 FF E0`）。
+  - **根因**：PC 端（`worker/imgzip-worker.ps1:171-173,376-380`）与 NAS 端（`worker/nas-worker.sh:301-303`）均只按文件扩展名决定是否省略 `--format` 及组批分组，看到 `.jpg` 与目标 `jpeg` 同名便省略 `--format jpeg`；同理，按扩展名分流也可能让「后缀改为 `.jpg` 的真 GIF / 动图 WebP / APNG」绕过 0.5.1 的动图跳过检测。
+  - **修复方向**：PC 与 NAS 统一增加零依赖文件头魔数探测（读前 12–21 字节：`FF D8 FF` → `jpeg`、`89 50 4E 47` → `png`、`RIFF....WEBP` → `webp`、`GIF87a`/`GIF89a` → `gif`；读头失败或测试占位文件无法匹配魔数时回退到扩展名）：
+    1. 清单阶段按**真实格式**判定是否跳过动图（真实为 `gif`、动图 `webp` 或 APNG 即使后缀是 `.jpg` 也自动跳过，勾选「复制其他文件」时原样保留）。
+    2. 组批分组与 `--format` 传参依据**真实格式**而非扩展名：`format != "keep" && format != realFormat` 时强制传 `--format`（让假 `.jpg` 真 PNG 真正转为 JPEG，同时让假 `.png` 真 JPEG 在目标 `jpeg` 时正确省略 `--format` 避免引擎拒转）。
+  - **测试要点**：在 `tests/ImgZip.Tests/Program.cs` 与 `tests/nas-worker-copy.sh` 覆盖「后缀 `.jpg` 实际 PNG 头在 `format=jpeg` 时传入 `--format jpeg`」「后缀 `.png` 实际 JPEG 头在 `format=jpeg` 时不传 `--format`」「后缀 `.jpg` 实际 GIF89a 头自动跳过/原样复制」，并执行变异验证。
+
+- [ ] **新增右键/窗口封装 `.ts` 视频为 `.mp4` 功能（基于 `ffmpeg` 无损 remux）**
+  - **记录日期**：2027-01-02
+  - **参考工作流**：对目标目录内 `.ts` 文件（或选中的 `.ts` 文件）输出同目录同名 `.mp4`，目标已存在则跳过；核心命令 `ffmpeg -hide_banner -loglevel error -stats -i <in.ts> -c copy -bsf:a aac_adtstoasc -movflags +faststart <out.mp4>`；失败时清理残缺输出。
+  - **已确认的产品决策**：
+    - **`ffmpeg` 来源**：直接调用系统 `PATH` 中的 `ffmpeg`（PC 端读本机 `PATH`，NAS 端读远端 `PATH`；均不随安装包内置，未检测到时给出明确安装/配置提示）。
+    - **入口与按钮统一**：不新增第二个右键菜单项，将现有 3 处右键菜单文案由「使用 ImgZip 压缩图片」改为「**使用 ImgZip 压缩**」；来源进入窗口后统一复用同一个开始/发送任务按钮。
+    - **双引擎同步支持**：PC 引擎与 NAS 引擎均支持 TS 无损封装；NAS 路径自动沿用现有 SMB → Linux 路径映射，通过 SSH 在 NAS 本地调远端 `ffmpeg` 原地封装，避免大体积 `.ts` 经 SMB 往返。
+  - **结合 ImgZip 架构的调整方案**：
+    1. **右键菜单与来源路由（`installer/ImgZip.iss`、`MainViewModel.cs`）**：右键菜单仍沿用现有的 `--path "%1"` / `"%V"` 与 `InstanceBroker` 转发，仅更新文案为「使用 ImgZip 压缩」；来源进入窗口后由 `resolve` 识别待处理内容（纯图片 → 图片压缩模式；纯 `.ts` → 自动切为 TS 封装模式；同时含图片与 `.ts` 时允许在窗口内切换任务类型），仍由同一个开始按钮提交任务。拖放和界面选择 `.ts` 文件/文件夹也随之原生支持。
+    2. **双引擎执行层与原子落盘（`worker/imgzip-worker.ps1`、`worker/nas-worker.sh`）**：复用 `TaskCoordinator` 的名额分配、任务进度、取消、强制关闭与进程树/远端 `setsid` 清理机制；PC 与 NAS 端 `ffmpeg` 均先输出到同目录隐藏临时文件（显式指定 `-f mp4`，如 `.imgzip-<jobId>-<index>.tmp.mp4`），成功后再原子重命名为 `<name>.mp4`，避免中途取消或报错留下残缺 `.mp4` 被下次误判“已存在”；目标 `.mp4` 已存在计入 `skipped`；取消/强关时自动清理所有未完成临时文件。
+    3. **音频流兼容兜底**：`-bsf:a aac_adtstoasc` 仅适用于 AAC-ADTS 音轨，若遇无音轨或非 AAC 音轨的 `.ts` 导致该滤镜报错，需自动回退为不带 `-bsf:a aac_adtstoasc` 重试（或先探测音轨编码）；PC 与 NAS 两侧行为一致。
+    4. **默认行为**：对齐原脚本习惯——默认仅扫描当前层 `.ts`（可选勾选是否包含子目录）、保留原 `.ts` 文件、跳过已存在 `.mp4`。
+  - **实施进度（2027-01-02 更新，供接手参考）**：
+    - [x] **Batch 1 — Core 协议、探测隔离与地基**（已提交 `a0dc000`，尚未 push）：`Models.cs`（`CompressionOptions.TaskKind`、`WorkerRequest.FfmpegPath`、`WorkerEvent.PcFfmpegAvailable`/`NasFfmpegAvailable`、`Display.Summary`）、`MainViewModel.cs`（来源识别 `DetectSourceKind`、`SelectTaskKind`、`HasMixedSourceKinds`、`IsImageTask`/`IsRemuxTsTask`、`OutputHeading`、隔离探测文案）、`TaskCoordinator.cs` & `CompressionTaskViewModel.cs`（TS 强制 `Threads=1`、按 `(Sources, TaskKind)` 去重）、`ForceClose.cs`（`StagingCleaner` 递归清理 `.imgzip-<jobId>-*.tmp.mp4`）。
+    - [x] **Batch 2 — PC & NAS 双端 `ffmpeg` 执行层**（已提交 `9a55098`，尚未 push）：`worker/imgzip-worker.ps1`（`Resolve-FfmpegPath` 含注册表 User/Machine `PATH` 兜底、`probe` 独立 `pcFfmpegAvailable`、`Run-LocalRemuxTs`、非 AAC 自动回退、NAS 共享根目录 `openOutput` 映射修复）、`worker/nas-worker.sh`（`resolve_ffmpeg`、`probe` 独立 `nasFfmpegAvailable`、`TASK_KIND=remux-ts` 串行执行与取消清理 `$job_dir/temps`）、假 `ffmpeg` 替身与全套自动化测试（`build/test.ps1` 96 项 C# + 11 项 NAS Bash 全绿，4 项变异验证命中）。
+    - [x] **Batch 3 — 图片文件头魔数识别**：PC（`Get-RealImageFormat`）与 NAS（`detect_real_format`）统一按文件头魔数决定 `--format` 传参与伪装后缀动图跳过，97 项 C# 测试全绿并通过变异验证。
+    - [ ] **Batch 4（待接手）— WinUI 界面联动、右键菜单统一、文档与 0.5.2 发版**：
+      1. `src/ImgZip.App/MainWindow.xaml`（**务必保留 UTF-8 带 BOM + CRLF**）与 `MainWindow.xaml.cs`：绑定 `IsImageTask`/`IsRemuxTsTask`/`HasMixedSourceKinds`/`OutputHeading`，混合目录提供模式切换按钮，TS 模式下隐藏图片预设与高级设置并展示 TS 封装说明；文件选择器加入 `.ts` 扩展名并将「添加图片」调整为「添加文件」；更新标题/提示文案。
+      2. `installer/ImgZip.iss`：将现有 3 处右键菜单文案由「使用 ImgZip 压缩图片」统一改为「使用 ImgZip 压缩」。
+      3. 同步更新 `docs/PROTOCOL.md`、`README.md`、`docs/TODO-next-release.md`，真机验证真实 `.ts`（PC & NAS）与假 `.jpg` 真 PNG 压缩。
+      4. 严格按「先升 `Directory.Build.props` & `src/ImgZip.App/app.manifest` 到 `0.5.2` 并 `git commit`，再运行 `pwsh -NoProfile -File build/windows.ps1 -CompilerPath .tools/inno/ISCC.exe`」顺序打包。
+
+---
+
+> 以下一至六节为已随 `0.5.1`（`0668d8b`）发版完成的 25 项归档记录。
 
 ## 一、用户反馈功能修复
 

@@ -121,9 +121,11 @@ foreach (var source in inputs)
     }
     if (name.StartsWith("empty", StringComparison.Ordinal)) { Console.Error.WriteLine($"Empty output fixture: {source}"); errors++; continue; }
     var extension = Path.GetExtension(source).TrimStart('.').ToLowerInvariant();
+    var bytes = await File.ReadAllBytesAsync(source);
+    var realFormat = DetectRealFormat(bytes, extension);
     if (format is not null)
     {
-        if ((extension == "jpg" ? "jpeg" : extension) == format)
+        if (realFormat == format)
         {
             Console.Error.WriteLine($"Same-format conversion is invalid: {source}");
             if (verbose >= 3) Console.WriteLine($"[Error] {source} -> {Path.Combine(output, name)}");
@@ -132,10 +134,23 @@ foreach (var source in inputs)
         extension = format == "jpeg" ? "jpg" : format;
     }
     var target = Path.Combine(output, Path.GetFileNameWithoutExtension(source) + "." + extension);
-    var bytes = await File.ReadAllBytesAsync(source);
-    await File.WriteAllBytesAsync(target, bytes[..Math.Max(1, bytes.Length / 2)]);
+    var outBytes = bytes[..Math.Max(1, bytes.Length / 2)];
+    if (format == "jpeg" && outBytes.Length >= 3) { outBytes[0] = 0xFF; outBytes[1] = 0xD8; outBytes[2] = 0xFF; }
+    else if (format == "png" && outBytes.Length >= 4) { outBytes[0] = 0x89; outBytes[1] = 0x50; outBytes[2] = 0x4E; outBytes[3] = 0x47; }
+    await File.WriteAllBytesAsync(target, outBytes);
     success++;
     if (verbose >= 3) Console.WriteLine($"[Success] {source} -> {target}");
 }
 Console.WriteLine($"Compressed {inputs.Count} files ({success} success, 0 skipped, {errors} errors)");
 return 0;
+
+static string DetectRealFormat(byte[] bytes, string extension)
+{
+    if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return "jpeg";
+    if (bytes.Length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return "png";
+    if (bytes.Length >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+        bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) return "webp";
+    if (bytes.Length >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 &&
+        (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61) return "gif";
+    return extension == "jpg" ? "jpeg" : extension;
+}

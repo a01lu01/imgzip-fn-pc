@@ -531,6 +531,36 @@ await Test("real PowerShell worker: copies skipped animated images verbatim when
         Check(srcBytes.SequenceEqual(dstBytes), $"Animated image was altered instead of copied verbatim: {anim}");
     }
 });
+await Test("real PowerShell worker: detects real image format by magic header for --format and disguised animations", async () =>
+{
+    var dir = Path.Combine(scratch, "magic-header");
+    Directory.CreateDirectory(dir);
+    byte[] jpegBytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01];
+    var pngBytes = MakePngFixture(false);
+    var apngBytes = MakePngFixture(true);
+    var animWebpBytes = MakeWebpFixture(0x02);
+    var gifBytes = System.Text.Encoding.ASCII.GetBytes("GIF89a0123456789012345");
+    await File.WriteAllBytesAsync(Path.Combine(dir, "fake-png.jpg"), pngBytes);
+    await File.WriteAllBytesAsync(Path.Combine(dir, "fake-jpeg.png"), jpegBytes);
+    await File.WriteAllBytesAsync(Path.Combine(dir, "fake-gif.jpg"), gifBytes);
+    await File.WriteAllBytesAsync(Path.Combine(dir, "fake-apng.jpg"), apngBytes);
+    await File.WriteAllBytesAsync(Path.Combine(dir, "fake-animwebp.jpg"), animWebpBytes);
+
+    var events = await Execute(Request([dir], new() { Format = "jpeg", CopySkippedFiles = true }));
+    var last = events.Last();
+    Check(last.State == "succeeded" && last.Total == 2 && last.Succeeded == 2 && last.Skipped == 3 && last.CopyTotal == 3 && last.Copied == 3, Wire.Encode(last));
+    var fakePngOut = await File.ReadAllBytesAsync(Path.Combine(last.Output, "fake-png.jpg"));
+    Check(fakePngOut.Length >= 3 && fakePngOut[0] == 0xFF && fakePngOut[1] == 0xD8 && fakePngOut[2] == 0xFF,
+        "Disguised PNG with .jpg extension was not passed --format jpeg");
+    Check(File.Exists(Path.Combine(last.Output, "fake-jpeg.jpg")),
+        "Disguised JPEG with .png extension did not succeed without --format jpeg");
+    foreach (var disguised in new[] { "fake-gif.jpg", "fake-apng.jpg", "fake-animwebp.jpg" })
+    {
+        var srcBytes = await File.ReadAllBytesAsync(Path.Combine(dir, disguised));
+        var dstBytes = await File.ReadAllBytesAsync(Path.Combine(last.Output, disguised));
+        Check(srcBytes.SequenceEqual(dstBytes), $"Disguised animated image was not copied verbatim: {disguised}");
+    }
+});
 await Test("real worker: Unicode, spaces, special characters and same-format handling", async () =>
 {
     var special = OperatingSystem.IsWindows() ? "旅途 ' $ & 한글.jpg" : "旅途 ' \" $ & 한글.jpg";

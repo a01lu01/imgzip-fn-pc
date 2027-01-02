@@ -130,8 +130,10 @@ function Invoke-Remote {
 function Resolve-WindowsPath([string]$Path) {
     if ($Path.StartsWith('\\')) { return $Path }
     if ($env:OS -eq 'Windows_NT' -and $Path -match '^[a-zA-Z]:\\') {
-        $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $Path.Substring(0,2)) -ErrorAction SilentlyContinue
-        if ($disk -and $disk.DriveType -eq 4 -and $disk.ProviderName) { return $disk.ProviderName.TrimEnd('\') + '\' + $Path.Substring(3) }
+        try {
+            $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $Path.Substring(0,2)) -ErrorAction SilentlyContinue
+            if ($disk -and $disk.DriveType -eq 4 -and $disk.ProviderName) { return $disk.ProviderName.TrimEnd('\') + '\' + $Path.Substring(3) }
+        } catch { }
     }
     return [IO.Path]::GetFullPath($Path)
 }
@@ -168,13 +170,40 @@ function Resolve-NasSources {
     }
     return ,$paths
 }
-function Get-NativeArgs {
+function Get-RealImageFormat {
     param([string]$Path)
+    # 按文件头魔数识别真实图片格式，无法匹配或读头异常时回退到扩展名。
+    $fallback = [IO.Path]::GetExtension($Path).TrimStart('.').ToLowerInvariant()
+    if ($fallback -eq 'jpg') { $fallback = 'jpeg' }
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $header = New-Object byte[] 12
+        $read = 0
+        while ($read -lt 12) {
+            $n = $stream.Read($header, $read, 12 - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -ge 3 -and $header[0] -eq 0xFF -and $header[1] -eq 0xD8 -and $header[2] -eq 0xFF) { return 'jpeg' }
+        if ($read -ge 4 -and $header[0] -eq 0x89 -and $header[1] -eq 0x50 -and $header[2] -eq 0x4E -and $header[3] -eq 0x47) { return 'png' }
+        if ($read -ge 12 -and $header[0] -eq 0x52 -and $header[1] -eq 0x49 -and $header[2] -eq 0x46 -and $header[3] -eq 0x46 -and
+            $header[8] -eq 0x57 -and $header[9] -eq 0x45 -and $header[10] -eq 0x42 -and $header[11] -eq 0x50) { return 'webp' }
+        if ($read -ge 6 -and $header[0] -eq 0x47 -and $header[1] -eq 0x49 -and $header[2] -eq 0x46 -and $header[3] -eq 0x38 -and
+            ($header[4] -eq 0x37 -or $header[4] -eq 0x39) -and $header[5] -eq 0x61) { return 'gif' }
+        return $fallback
+    } catch {
+        return $fallback
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+function Get-NativeArgs {
+    param([string]$Path, [string]$RealFormat = '')
     $o = $request.options
     $a = @('-e','--keep-dates','--threads',"$($o.threads)")
-    $extension = [IO.Path]::GetExtension($Path).TrimStart('.').ToLowerInvariant()
-    if ($extension -eq 'jpg') { $extension = 'jpeg' }
-    if ($o.format -ne 'keep' -and $o.format -ne $extension) { $a += @('--format',[string]$o.format) }
+    $sourceFormat = if ($RealFormat) { $RealFormat } else { Get-RealImageFormat $Path }
+    if ($o.format -ne 'keep' -and $o.format -ne $sourceFormat) { $a += @('--format',[string]$o.format) }
     if ($o.lossless) { $a += '--lossless' } else {
         $a += @('-q',"$($o.quality)")
         if ($o.maxSize -gt 0) { $a += @('--max-size',"$($o.maxSize)") }
@@ -259,12 +288,13 @@ function Select-LocalSources {
     return ,$sources
 }
 function Test-AnimatedImage {
-    param([string]$Path, [string]$Extension)
+    param([string]$Path, [string]$RealFormat)
     # 读头异常时保守回退为非动图，不中断整个清单扫描。
+    if ($RealFormat -eq 'gif') { return $true }
     $stream = $null
     try {
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-        if ($Extension -eq '.webp') {
+        if ($RealFormat -eq 'webp') {
             $header = New-Object byte[] 21
             $read = 0
             while ($read -lt 21) {
@@ -278,7 +308,7 @@ function Test-AnimatedImage {
             if ($header[12] -ne 0x56 -or $header[13] -ne 0x50 -or $header[14] -ne 0x38 -or $header[15] -ne 0x58) { return $false }
             return ($header[20] -band 0x02) -ne 0
         }
-        if ($Extension -eq '.png') {
+        if ($RealFormat -eq 'png') {
             $sig = New-Object byte[] 8
             if ($stream.Read($sig, 0, 8) -ne 8) { return $false }
             if ($sig[0] -ne 0x89 -or $sig[1] -ne 0x50 -or $sig[2] -ne 0x4E -or $sig[3] -ne 0x47 -or
@@ -322,11 +352,15 @@ function Read-Manifest {
         } else {
             $ext = $item.Extension.ToLowerInvariant()
             $isSupportedStatic = $ext -in @('.jpg','.jpeg','.png','.webp')
-            if ($isSupportedStatic -and $ext -in @('.png','.webp') -and (Test-AnimatedImage $item.FullName $ext)) {
-                $isSupportedStatic = $false
+            $realFormat = ''
+            if ($isSupportedStatic) {
+                $realFormat = Get-RealImageFormat $item.FullName
+                if ($realFormat -eq 'gif' -or ($realFormat -in @('png','webp') -and (Test-AnimatedImage $item.FullName $realFormat))) {
+                    $isSupportedStatic = $false
+                }
             }
             if ($isSupportedStatic) {
-                $files.Add(@{path=$item.FullName;size=[long]$item.Length})
+                $files.Add(@{path=$item.FullName;size=[long]$item.Length;realFormat=$realFormat})
             } else {
                 $script:skippedCount++
                 if ($copySkipped) { $copyFiles.Add(@{path=$item.FullName;size=[long]$item.Length}) }
@@ -483,9 +517,9 @@ function Run-Local {
     $plain = New-Object 'System.Collections.Generic.List[int]'
     $convert = New-Object 'System.Collections.Generic.List[int]'
     for ($i = 0; $i -lt $total; $i++) {
-        $ext = [IO.Path]::GetExtension([string]$files[$i].path).TrimStart('.').ToLowerInvariant()
-        if ($ext -eq 'jpg') { $ext = 'jpeg' }
-        if ($request.options.format -ne 'keep' -and $request.options.format -ne $ext) { $convert.Add($i) } else { $plain.Add($i) }
+        $sourceFormat = [string]$files[$i].realFormat
+        if (-not $sourceFormat) { $sourceFormat = Get-RealImageFormat ([string]$files[$i].path) }
+        if ($request.options.format -ne 'keep' -and $request.options.format -ne $sourceFormat) { $convert.Add($i) } else { $plain.Add($i) }
     }
     $batches = New-Object 'System.Collections.Generic.List[object]'
     foreach ($group in @($plain, $convert)) {
@@ -514,7 +548,7 @@ function Run-Local {
         $emitted = New-Object 'System.Collections.Generic.HashSet[int]'
         try {
             $a = @()
-            $a += Get-NativeArgs ([string]$files[$batchIndexes[0]].path)
+            $a += Get-NativeArgs ([string]$files[$batchIndexes[0]].path) ([string]$files[$batchIndexes[0]].realFormat)
             $ti = [Array]::IndexOf($a, '--threads')
             $batchThreads = [Math]::Min([Math]::Max(1, [int]$request.options.threads), $batchIndexes.Count)
             if ($ti -ge 0) { $a[$ti + 1] = "$batchThreads" }

@@ -336,7 +336,25 @@ if [ "$TASK_KIND" = remux-ts ]; then
 fi
 if [ ! -x "$engine" ] && [ "$dry" != true ]; then terminal failed 'caesiumclt is missing; run the existing -Setup command'; exit 0; fi
 files=()
+file_formats=()
 copy_files=()
+detect_real_format() {
+  local file="$1" detected fallback
+  fallback=$(printf '%s' "${file##*.}" | tr '[:upper:]' '[:lower:]')
+  [ "$fallback" != jpg ] || fallback=jpeg
+  if command -v od >/dev/null 2>&1; then
+    detected=$(od -An -tx1 -N 12 -v -- "$file" 2>/dev/null | awk '
+      { for (i=1; i<=NF; i++) b[++n] = tolower($i) }
+      END {
+        if (n >= 3 && b[1] b[2] b[3] == "ffd8ff") { print "jpeg"; exit }
+        if (n >= 4 && b[1] b[2] b[3] b[4] == "89504e47") { print "png"; exit }
+        if (n >= 12 && b[1] b[2] b[3] b[4] == "52494646" && b[9] b[10] b[11] b[12] == "57454250") { print "webp"; exit }
+        if (n >= 6 && (b[1] b[2] b[3] b[4] b[5] b[6] == "474946383761" || b[1] b[2] b[3] b[4] b[5] b[6] == "474946383961")) { print "gif"; exit }
+      }
+    ' || true)
+  fi
+  if [ -n "$detected" ]; then printf '%s' "$detected"; else printf '%s' "$fallback"; fi
+}
 is_animated_webp() {
   local file="$1"
   command -v od >/dev/null 2>&1 || return 1
@@ -403,17 +421,22 @@ is_animated_png() {
   return 1
 }
 include_file() {
-  local file="$1" lower
+  local file="$1" lower real_fmt
   lower=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
   if [ -L "$file" ]; then skipped=$((skipped + 1)); return; fi
   case "$lower" in
-    *.jpg|*.jpeg) files+=("$file");;
-    *.png)
-      if is_animated_png "$file"; then skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
-      else files+=("$file"); fi;;
-    *.webp)
-      if is_animated_webp "$file"; then skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
-      else files+=("$file"); fi;;
+    *.jpg|*.jpeg|*.png|*.webp)
+      real_fmt=$(detect_real_format "$file")
+      if [ "$real_fmt" = gif ]; then
+        skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
+      elif [ "$real_fmt" = png ] && is_animated_png "$file"; then
+        skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
+      elif [ "$real_fmt" = webp ] && is_animated_webp "$file"; then
+        skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file")
+      else
+        files+=("$file")
+        file_formats+=("$real_fmt")
+      fi;;
     *) skipped=$((skipped + 1)); [ "$COPY_SKIPPED" != true ] || copy_files+=("$file");;
   esac
 }
@@ -579,10 +602,10 @@ mem_warned=false
 run_one() {
   local index="$1" file="${files[$1]}" stage="$output/.imgzip-$JOB_ID-$1" log="$job_dir/file-$1.log" result="$job_dir/result-$1"
   local args=(-e --keep-dates --threads 1)
-  local extension size_before size_after generated relative relative_dir destination directory_ok leaf target serial rc remaining component matched
-  extension=$(printf '%s' "${file##*.}" | tr '[:upper:]' '[:lower:]')
-  [ "$extension" != jpg ] || extension=jpeg
-  if [ "$FORMAT" != keep ] && [ "$FORMAT" != "$extension" ]; then args+=(--format "$FORMAT"); fi
+  local real_fmt size_before size_after generated relative relative_dir destination directory_ok leaf target serial rc remaining component matched
+  real_fmt="${file_formats[$1]:-}"
+  if [ -z "$real_fmt" ]; then real_fmt=$(detect_real_format "$file"); fi
+  if [ "$FORMAT" != keep ] && [ "$FORMAT" != "$real_fmt" ]; then args+=(--format "$FORMAT"); fi
   if [ "$LOSSLESS" = true ]; then args+=(--lossless); else args+=(-q "$QUALITY"); [ "$MAX_SIZE" -eq 0 ] || args+=(--max-size "$MAX_SIZE"); fi
   if [ "$RESIZE" != none ]; then
     case "$RESIZE" in long) option=--long-edge;; short) option=--short-edge;; width) option=--width;; height) option=--height;; esac

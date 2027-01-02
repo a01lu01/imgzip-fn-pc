@@ -13,13 +13,18 @@ set -euo pipefail
 if [ "${1:-}" = "--version" ]; then echo "caesiumclt fixture"; exit 0; fi
 out=''
 src=''
+fmt=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out=$2; shift 2;;
+    --format) fmt=$2; shift 2;;
+    --threads|-q|--max-size|--long-edge|--short-edge|--width|--height) shift 2;;
+    -*) shift;;
     *) src=$1; shift;;
   esac
 done
 [ -n "$out" ] && [ -n "$src" ]
+if [ -n "${IMGZIP_ARG_LOG:-}" ]; then printf '%s|%s\n' "$(basename -- "$src")" "$fmt" >> "$IMGZIP_ARG_LOG"; fi
 : > "$out/$(basename -- "$src")"
 EOF
 chmod +x "$tmp/home/bin/caesiumclt"
@@ -178,6 +183,29 @@ for f in anim.gif anim.webp anim.png; do
   cmp -s "$anim_copy/$f" "${anim_copy}_compressed/$f" || { echo "FAIL nas animated image altered: $f" >&2; exit 1; }
 done
 echo 'PASS nas-worker animated image skip and copy'
+
+# 验证按文件头魔数识别真实图片格式：假 .jpg 真 PNG 传 --format jpeg；假 .png 真 JPEG 省略 --format；伪装后缀动图跳过并原样复制
+magic_dir="$tmp/magic-header"
+mkdir -p "$magic_dir"
+printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04IDAT\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00IEND\x00\x00\x00\x00' > "$magic_dir/fake-png.jpg"
+printf '\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01' > "$magic_dir/fake-jpeg.png"
+printf 'GIF89a0123456789012345' > "$magic_dir/fake-gif.jpg"
+printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08acTL\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04IDAT\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00IEND\x00\x00\x00\x00' > "$magic_dir/fake-apng.jpg"
+printf 'RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$magic_dir/fake-animwebp.jpg"
+magic_job="$tmp/home/.cache/imgzip/jobs/0000000000000000000000000000001a"
+mkdir -p "$magic_job"
+magic_b64=$(printf '%s' "$magic_dir" | base64 | tr -d '\r\n')
+magic_log="$tmp/magic-args.log"
+HOME="$tmp/home" IMGZIP_ARG_LOG="$magic_log" MODE=execute JOB_ID=0000000000000000000000000000001a SOURCES_B64="$magic_b64" FORMAT=jpeg QUALITY=90 \
+  RESIZE=none PIXELS=0 MAX_SIZE=0 THREADS=1 LOSSLESS=false NO_UPSCALE=true RECURSE=false \
+  COPY_SKIPPED=true DRY_RUN=false bash "$worker" >"$magic_job/out.events" 2>"$magic_job/err.log"
+grep -q '"total":2' "$magic_job/out.events" && grep -q '"skipped":3' "$magic_job/out.events" && grep -q '"copyTotal":3' "$magic_job/out.events" && grep -q '"state":"succeeded"' "$magic_job/out.events" || { echo 'FAIL nas magic header counts' >&2; cat "$magic_job/out.events" >&2; exit 1; }
+grep -qx 'fake-png.jpg|jpeg' "$magic_log" || { echo 'FAIL nas fake-png.jpg did not pass --format jpeg' >&2; cat "$magic_log" >&2; exit 1; }
+grep -qx 'fake-jpeg.png|' "$magic_log" || { echo 'FAIL nas fake-jpeg.png passed --format unexpectedly' >&2; cat "$magic_log" >&2; exit 1; }
+for f in fake-gif.jpg fake-apng.jpg fake-animwebp.jpg; do
+  cmp -s "$magic_dir/$f" "${magic_dir}_compressed/$f" || { echo "FAIL nas disguised animated image not copied verbatim: $f" >&2; exit 1; }
+done
+echo 'PASS nas-worker magic header format detection and disguised animations'
 
 # 验证 NAS 端 ffmpeg 探测隔离（nasFfmpegAvailable 与 nasAvailable 独立）及 remux-ts 执行、非 AAC 回退、大小写去重跳过与清理
 fake_ffmpeg="$tmp/home/bin/fake-ffmpeg"
