@@ -6,12 +6,12 @@
 
 ## 1. 这是什么
 
-Windows 图片批量压缩工具。WinUI 3 + C# / .NET 10，双引擎：
+Windows 图片批量压缩与 `.ts` 视频无损封装工具。WinUI 3 + C# / .NET 10，双引擎：
 
-- **PC 引擎**：随安装包自带 `caesiumclt.exe`，多进程并发组批调用。
-- **NAS 引擎**：经 SSH 在 fnOS / 类 Linux NAS 上执行固定 Bash 脚本。
+- **PC 引擎**：随安装包自带 `caesiumclt.exe`（多进程并发组批压缩图片）；`.ts` 无损封装调用本机系统 `PATH` 中的 `ffmpeg`。
+- **NAS 引擎**：经 SSH 在 fnOS / 类 Linux NAS 上执行固定 Bash 脚本（图片压缩调用 `~/bin/caesiumclt`，`.ts` 封装调用 NAS 系统 `PATH` 中的 `ffmpeg`）。
 
-一个进程、多个窗口，**一窗一任务**：每个窗口承载一个压缩任务（草稿 → 运行 → 结果），窗口不重复使用。PC 任务按 CPU 核数并发，NAS 任务串行（可与 PC 并行），名额由应用级单例统一分配。
+一个进程、多个窗口，**一窗一任务**：每个窗口承载一个任务（草稿 → 运行 → 结果），窗口不重复使用。PC 任务按 CPU 核数并发，NAS 任务串行（可与 PC 并行），名额由应用级单例统一分配；TS 无损封装单任务强制串行（`Threads = 1`）以保护磁盘 I/O。
 
 ---
 
@@ -60,8 +60,8 @@ build/                  构建与测试脚本
 
 | 文件 | 职责 |
 | --- | --- |
-| `worker/imgzip-worker.ps1` | 无界面入口。ops：`probe / resolve / run / cancel / inspect`。标准输入一行 JSON，标准输出 JSON-lines，标准错误为诊断 |
-| `worker/nas-worker.sh` | 固定远程脚本，经 `bash -s` 送入，并发夹取到 `min(请求值, nproc, 4)` 并按可用内存下调 |
+| `worker/imgzip-worker.ps1` | 无界面入口（**UTF-8 带 BOM + CRLF**）。ops：`probe / resolve / run / cancel / inspect`，支持图片魔数格式识别/动图跳过与 `remux-ts` 无损封装 |
+| `worker/nas-worker.sh` | 固定远程脚本（**UTF-8 无 BOM + LF**），经 `bash -s` 送入，图片并发夹取到 `min(请求值, nproc, 4)` 并按可用内存下调，`remux-ts` 顺序串行封装 |
 
 协议细节见 [PROTOCOL.md](docs/PROTOCOL.md)。**改 worker 的输出字段必须同步改 `Models.cs` 与 `WorkerClient.cs`**，否则事件会被静默丢弃或抛 `InvalidDataException`。
 
@@ -111,6 +111,8 @@ pwsh -NoProfile -File build/windows.ps1 -CompilerPath .tools/inno/ISCC.exe -Skip
 | 文件 | BOM | 换行 |
 | --- | --- | --- |
 | `src/ImgZip.App/MainWindow.xaml` | **有** | CRLF |
+| `worker/imgzip-worker.ps1` | **有** | CRLF |
+| `worker/nas-worker.sh` | 无 | LF |
 | `src/ImgZip.App/MainWindow.xaml.cs` | 无 | CRLF |
 | `src/ImgZip.App/SettingsDialog.xaml` | 无 | CRLF |
 | `src/ImgZip.App/App.xaml.cs` | 无 | LF |
@@ -118,7 +120,7 @@ pwsh -NoProfile -File build/windows.ps1 -CompilerPath .tools/inno/ISCC.exe -Skip
 | `tests/ImgZip.Tests/LifecycleTests.cs` | 无 | CRLF |
 | `tests/ImgZip.Tests/Program.cs` | 无 | LF |
 | `README.md`、`docs/WINDOWS.md`、`docs/VALIDATION.md`、`docs/DESIGN-A.md`、`docs/PROTOCOL.md` | 无 | CRLF |
-| `docs/UI-ISSUES-0.5.0-followup.md`、`docs/TESTING.md`、`AGENTS.md` | 无 | LF |
+| `docs/archive/UI-ISSUES-0.5.0-followup.md`、`docs/TESTING.md`、`AGENTS.md` | 无 | LF |
 
 改文档前先跑一次核对，别信这张表：
 
@@ -144,7 +146,7 @@ $b = [IO.File]::ReadAllBytes($path)
 
 ### 4.5 一个任务栏按钮点击不产生任何消息
 
-裸点合并后的任务栏按钮只弹缩略图浮层，**不激活任何窗口**，因此不发 `WM_ACTIVATEAPP`。详见 [UI-ISSUES-0.5.0-followup.md 的问题 3](docs/UI-ISSUES-0.5.0-followup.md)。不要再试图用窗口消息修「一次点击还原全部」——没有可挂的触发点。
+裸点合并后的任务栏按钮只弹缩略图浮层，**不激活任何窗口**，因此不发 `WM_ACTIVATEAPP`。详见 [UI-ISSUES-0.5.0-followup.md 的问题 3](docs/archive/UI-ISSUES-0.5.0-followup.md)。不要再试图用窗口消息修「一次点击还原全部」——没有可挂的触发点。
 
 ---
 
@@ -152,13 +154,13 @@ $b = [IO.File]::ReadAllBytes($path)
 
 | 你要改的 | 先读 |
 | --- | --- |
-| 窗口行为（可见性、关闭、召回） | [FEATURES-one-task-per-window.md](docs/FEATURES-one-task-per-window.md)，特别是「关键约束」与「踩到的坑」 |
-| 任务生命周期、名额、持久化 | [FEATURES-one-task-per-window.md](docs/FEATURES-one-task-per-window.md) 阶段 1c–3；[PROTOCOL.md](docs/PROTOCOL.md) |
-| 关闭 / 强杀 / 崩溃恢复 | [FEATURES-force-close.md](docs/FEATURES-force-close.md)、[FEATURES-job-directory-reclaim.md](docs/FEATURES-job-directory-reclaim.md) |
-| 引擎选择与回落 | [FEATURES-engine-mode-selection.md](docs/FEATURES-engine-mode-selection.md) |
+| 窗口行为（可见性、关闭、召回） | [FEATURES-one-task-per-window.md](docs/archive/FEATURES-one-task-per-window.md)，特别是「关键约束」与「踩到的坑」 |
+| 任务生命周期、名额、持久化 | [FEATURES-one-task-per-window.md](docs/archive/FEATURES-one-task-per-window.md) 阶段 1c–3；[PROTOCOL.md](docs/PROTOCOL.md) |
+| 关闭 / 强杀 / 崩溃恢复 | [FEATURES-force-close.md](docs/archive/FEATURES-force-close.md)、[FEATURES-job-directory-reclaim.md](docs/archive/FEATURES-job-directory-reclaim.md) |
+| 引擎选择与回落 | [FEATURES-engine-mode-selection.md](docs/archive/FEATURES-engine-mode-selection.md) |
 | 界面与配色 | [DESIGN-A.md](docs/DESIGN-A.md) |
 | 构建、安装、卸载、诊断路径 | [WINDOWS.md](docs/WINDOWS.md) |
-| 某处行为「为什么会这样」 | [UI-ISSUES-*](docs/) 系列，按版本找 |
+| 某处行为「为什么会这样」 | [docs/archive/](docs/archive/README.md) 中的 `UI-ISSUES-*` 与历史待办 |
 
 **这些文档记录的是「当时为什么这么选」，不是现状清单。** 行为以代码为准；发现文档与代码不一致时，改文档，并在提交信息里说明哪一句过期了。
 
@@ -180,9 +182,8 @@ $b = [IO.File]::ReadAllBytes($path)
 | --- | --- |
 | [README.md](README.md) | 面向用户：功能、安装、构建、首次配置、用法 |
 | [docs/WINDOWS.md](docs/WINDOWS.md) | 面向使用者：构建安装包、安装升级卸载、诊断文件位置 |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | 执行协议 v1：请求/事件字段、五个 operation 的语义 |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | 执行协议 v1：请求/事件字段、五个 operation 的语义（含魔数识别与 `remux-ts`） |
 | [docs/DESIGN-A.md](docs/DESIGN-A.md) | A 版界面规范与颜色 token |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | 验收清单（含尚未勾选的人工项） |
 | [docs/TESTING.md](docs/TESTING.md) | 测试怎么组织、怎么加、替身怎么用、变异验证怎么做 |
-| [docs/FEATURES-*.md](docs/) | 各特性的设计与实施记录 |
-| [docs/UI-ISSUES-*.md](docs/) | 各版本的用户反馈问题、根因与修复 |
+| [docs/archive/](docs/archive/README.md) | 历史特性设计、各版本排障记录与已完结待办归档 |

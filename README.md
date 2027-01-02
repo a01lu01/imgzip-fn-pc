@@ -6,7 +6,7 @@ Windows 上的图片批量压缩与 `.ts` 视频无损封装工具，双引擎�
 
 当前源码版本 **0.5.2**：新增 PC/NAS 双端 `.ts` 视频无损封装为 `.mp4`（来源自动识别，混合目录可一键切换模式，顺序封装保护磁盘 I/O，原子落盘与取消自动清理）与按文件头魔数识别真实图片格式（修复假 `.jpg` 真 PNG 未转码及伪装后缀动图绕过检测）；延续一窗一任务、默认引擎选择与崩溃自动清理设计。
 
-0.4.0 起：点 X 直接强制关闭，不再询问；关闭时终止运行中任务的执行层进程树（含引擎子进程）、清理暂存目录并写入终态；杀不掉时保留记录与进程身份，下次启动按 PID 自动定论。详见 [一窗一任务](docs/FEATURES-one-task-per-window.md)、[强制关闭设计](docs/FEATURES-force-close.md) 与 [任务目录回收](docs/FEATURES-job-directory-reclaim.md)。
+0.4.0 起：点 X 直接强制关闭，不再询问；关闭时终止运行中任务的执行层进程树（含引擎子进程）、清理暂存目录并写入终态；杀不掉时保留记录与进程身份，下次启动按 PID 自动定论。详见 [一窗一任务](docs/archive/FEATURES-one-task-per-window.md)、[强制关闭设计](docs/archive/FEATURES-force-close.md) 与 [任务目录回收](docs/archive/FEATURES-job-directory-reclaim.md)。
 
 ## 功能
 
@@ -99,20 +99,16 @@ NAS 侧需要 Bash 4+、GNU find/stat/coreutils、util-linux 的 setsid、ps/awk
 
 想改代码请先看 [接手指南](AGENTS.md)（代码结构、验证方式、已知的坑）。
 
-- [接手指南](AGENTS.md)
+### 现行核心文档
 
-- [Windows 构建与环境](docs/WINDOWS.md)
-- [协议说明](docs/PROTOCOL.md)
-- [检查与验收](docs/VALIDATION.md)
+- [接手指南](AGENTS.md)
+- [Windows 构建与使用说明](docs/WINDOWS.md)
+- [执行协议说明](docs/PROTOCOL.md)
+- [检查与验收清单](docs/VALIDATION.md)
 - [测试怎么写](docs/TESTING.md)
-- [界面设计](docs/DESIGN-A.md)
-- [0.3.6 其他文件复制](docs/FEATURES-0.3.6-copy-other-files.md)
-- [强制关闭：点 X 直接终止执行层](docs/FEATURES-force-close.md)
-- [任务目录回收](docs/FEATURES-job-directory-reclaim.md)
-- [引擎默认选择：自动推断 / 固定本机 / 记住上次](docs/FEATURES-engine-mode-selection.md)
-- [一窗一任务与新建任务置前](docs/FEATURES-one-task-per-window.md)
-- [0.3.5 NAS 并发事故与修复](docs/UI-ISSUES-0.3.5-nas-concurrency.md)
-- [0.5.0 后续问题记录（三个问题均已修复）](docs/UI-ISSUES-0.5.0-followup.md)
-- [0.3.4 修复记录](docs/UI-ISSUES-0.3.3-0.3.4.md)
-- [0.3.0 – 0.3.3 问题与改进](docs/UI-ISSUES-0.3.0-0.3.3.md)
+- [界面设计规范（A 版）](docs/DESIGN-A.md)
 - 界面方案演示（HTML，本地打开）：[design-demo](design-demo/README.md)
+
+### 历史归档
+
+已完成发版的历史特性设计与版本问题记录已统一归档至 [docs/archive/](docs/archive/README.md)（含 [0.5.1–0.5.2 已完结待办](docs/archive/TODO-0.5.1-0.5.2.md)、[一窗一任务](docs/archive/FEATURES-one-task-per-window.md)、[强制关闭](docs/archive/FEATURES-force-close.md)、[任务目录回收](docs/archive/FEATURES-job-directory-reclaim.md)、[引擎默认选择](docs/archive/FEATURES-engine-mode-selection.md)、[0.3.6 复制其他文件](docs/archive/FEATURES-0.3.6-copy-other-files.md) 及各版本 `UI-ISSUES-*` 排障记录）。

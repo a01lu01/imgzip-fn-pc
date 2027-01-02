@@ -193,7 +193,7 @@
 
 ## 五、统一修复时的验证纪律
 
-1. 每项修复按 [TESTING.md](TESTING.md) 配套自动化检查与变异验证（记得修改/还原后刷新文件时间戳以防 MSBuild 跳过编译）。
+1. 每项修复按 [TESTING.md](../TESTING.md) 配套自动化检查与变异验证（记得修改/还原后刷新文件时间戳以防 MSBuild 跳过编译）。
 2. 全量通过 `pwsh -NoProfile -File build/test.ps1` 及相应脚本/实机测试。
 3. 所有改动完成并执行 `git commit` 后，再运行 `build/windows.ps1` 构建安装包（确保安装包版本戳指向最新提交）。
 

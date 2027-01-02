@@ -15,9 +15,9 @@ pwsh -NoProfile -File build/test.ps1
 | 步骤 | 内容 |
 | --- | --- |
 | 1 | 构建 `tests/ImgZip.FakeEngine`（锁定模式还原） |
-| 2 | `dotnet run tests/ImgZip.Tests` —— C# 检查，当前 **74 组** |
+| 2 | `dotnet run tests/ImgZip.Tests` —— C# 检查，当前 **97 组** |
 | 3 | `tests/nas-worker-concurrency.sh` —— Git Bash，4 组 |
-| 4 | `tests/nas-worker-copy.sh` —— Git Bash |
+| 4 | `tests/nas-worker-copy.sh` —— Git Bash，8 组（复制、解析、并发、动图、魔数、ffmpeg 探测与 TS 封装） |
 | 5 | `worker/imgzip-worker.ps1` 语法解析 |
 
 第 3、4 步找不到 `bash.exe` 时打印 `SKIP` 而不是失败。第 5 步只解析不执行。
@@ -86,10 +86,11 @@ await LifecycleTests.RunAsync(scratch, Test);
 | `StoppableWorker` | `LifecycleTests.cs:883` | 能报告进程身份、能记录终止请求（含 PID）的 `IWorkerClient` | 强制关闭与崩溃恢复 |
 | `ImgZip.FakeEngine` | `tests/ImgZip.FakeEngine` | 见下 | 不装图片编解码器也能跑真实 worker |
 
-### FakeEngine 有两种人格
+### FakeEngine 有三种人格
 
-1. **假引擎**：被 `imgzip-worker.ps1` 当 `caesiumclt.exe` 调用时，按参数校验（缺 `-e` 返回 13、`--lossless` 与 `-q` 同用返回 14 等），把输入文件截半写到输出目录。文件名前缀是约定：`slow*` 睡 20 秒、`fail*` 报解码失败、`empty*` 报输出为空。这样真实 worker 的组批、配对字节、部分失败逻辑全都能测，且结果确定。
-2. **假 SSH**：当参数里同时有 `bash` 和 `-s` 时，它不执行收到的 Bash，而是从 `printf '%s' '<base64>' | base64 -d` 里解出变量，按 `MODE` 回放预设事件。主机名后缀决定人格：`@authfail` 报认证失败、`@offline` 报不可达、`@missing` 表示连上了但没有引擎、`disconnect` 源路径触发传输中断。
+1. **假图片引擎（`caesiumclt`）**：被 `imgzip-worker.ps1` 当 `caesiumclt.exe` 调用时，按参数校验（缺 `-e` 返回 13、`--lossless` 与 `-q` 同用返回 14 等），把输入文件截半写到输出目录。文件名前缀是约定：`slow*` 睡 20 秒、`fail*` 报解码失败、`empty*` 报输出为空。这样真实 worker 的组批、魔数格式转码、配对字节、部分失败逻辑全都能测，且结果确定。
+2. **假 `ffmpeg`**：当参数为 `-version` 或同时包含 `-c copy -f mp4` 时，校验 `-hide_banner`、`-nostdin`、`-movflags +faststart`，并按前缀模拟 `nonaac*`（带 `-bsf:a aac_adtstoasc` 失败、回退去掉后成功）、`fail*`（写半成品后失败）、`slow*`（延迟 20 秒供取消清理测试）。
+3. **假 SSH**：当参数里同时有 `bash` 和 `-s` 时，它不执行收到的 Bash，而是从 `printf '%s' '<base64>' | base64 -d` 里解出变量，按 `MODE` 回放预设事件。主机名后缀决定人格：`@authfail` 报认证失败、`@offline` 报不可达、`@missing` 表示连上了但没有图片引擎、`@missing-ffmpeg` 表示连上了但缺少 `ffmpeg`、`disconnect` 源路径触发传输中断。
 
 **加新事件字段时**，`FakeEngine` 与 `Models.cs` 要一起改，否则字段被反序列化成默认值而不报错。
 
@@ -109,7 +110,7 @@ await LifecycleTests.RunAsync(scratch, Test);
 
 如果第一条命中的断言不是你想验证的那条（检查按文件顺序执行，先跑的会先失败），临时放宽那条以看清后面那条的报错——**确认后必须恢复**，并在提交说明里写清楚放宽过。
 
-历史用法举例见 [UI-ISSUES-0.5.0-followup.md](UI-ISSUES-0.5.0-followup.md) 问题 2 的变异表：三条变异分别对应「问题 2 原样」「问题 1 原样」「冻结条件缺失」，每条都记录了具体报错文案。
+历史用法举例见 [UI-ISSUES-0.5.0-followup.md](archive/UI-ISSUES-0.5.0-followup.md) 问题 2 的变异表：三条变异分别对应「问题 2 原样」「问题 1 原样」「冻结条件缺失」，每条都记录了具体报错文案。
 
 ---
 

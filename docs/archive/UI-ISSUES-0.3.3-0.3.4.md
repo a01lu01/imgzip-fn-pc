@@ -29,7 +29,7 @@
 
 锁定依赖还原、原生 C# 引用程序集类型检查、PowerShell/Bash 语法、XAML/XML 静态检查通过。Mac 类型检查工具补齐 ToggleButton 的 Primitives 命名空间；工具中的 XAML 字段替身与引用统一警告不构成 Windows 构建或运行验证。完整 XAML 构建在 Mac 上受 Windows 专用编译器限制，未生成安装包。
 
-本版本只提交源码，不创建 GitHub Release、不触发 CI、不上传安装程序。Windows 构建命令和逐项验收见 [WINDOWS.md](WINDOWS.md) 与 [VALIDATION.md](VALIDATION.md)。
+本版本只提交源码，不创建 GitHub Release、不触发 CI、不上传安装程序。Windows 构建命令和逐项验收见 [WINDOWS.md](../WINDOWS.md) 与 [VALIDATION.md](../VALIDATION.md)。
 
 ## 后续修复（0.3.5 已处理）
 

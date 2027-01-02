@@ -11,7 +11,7 @@
 EngineIndex = NasEligible ? 1 : 0;
 ```
 
-`NasEligible`（[MainViewModel.cs:85](../src/ImgZip.Core/MainViewModel.cs)）要求已配置 Server，且全部来源是 UNC 路径或网络映射盘。用户手动点击引擎开关只修改当前草稿，不落盘，换一批来源就重新推断。
+`NasEligible`（[MainViewModel.cs:85](../../src/ImgZip.Core/MainViewModel.cs)）要求已配置 Server，且全部来源是 UNC 路径或网络映射盘。用户手动点击引擎开关只修改当前草稿，不落盘，换一批来源就重新推断。
 
 对"NAS 共享上的图想用本机 32 核压完"这类用法，用户每次都要手动切一次；对长期只用一侧的用户，首次选择也依赖路径形态猜。
 
@@ -27,7 +27,7 @@ EngineIndex = NasEligible ? 1 : 0;
 
 **不做"固定 NAS"。** 因为 NAS 引擎不接受本地路径——`worker/imgzip-worker.ps1` 的 `Resolve-NasSources` 会直接抛出 `NAS engine requires a UNC share or mapped NAS drive.`。本地来源选了固定 NAS 也必然被夹取回 PC，行为与 `auto` 完全一致，没有独立价值。
 
-`fixedPc` 反而有实际用途：NAS 任务并发硬编码为 1（[MainViewModel.Tasks.cs:131](../src/ImgZip.Core/MainViewModel.Tasks.cs)），而 PC 侧按 `PcConcurrency` 并发并可组批调用；把 NAS 共享上的图拉到本机压完，通常比串行跑 NAS 快。
+`fixedPc` 反而有实际用途：NAS 任务并发硬编码为 1（[MainViewModel.Tasks.cs:131](../../src/ImgZip.Core/MainViewModel.Tasks.cs)），而 PC 侧按 `PcConcurrency` 并发并可组批调用；把 NAS 共享上的图拉到本机压完，通常比串行跑 NAS 快。
 
 ## 关键设计：资格与偏好必须分离
 
