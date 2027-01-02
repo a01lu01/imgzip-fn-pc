@@ -47,13 +47,13 @@ Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{userprograms}\ImgZip"; Filename: "{app}\ImgZip.exe"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩图片"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\ImgZipWinUI"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\ImgZip.exe"",0"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\ImgZipWinUI\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ImgZip.exe"" --path ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩图片"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\ImgZipWinUI"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\ImgZip.exe"",0"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\ImgZipWinUI\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ImgZip.exe"" --path ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩图片"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\ImgZipWinUI"; ValueType: string; ValueName: ""; ValueData: "使用 ImgZip 压缩"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\ImgZipWinUI"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\ImgZip.exe"",0"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\ImgZipWinUI\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ImgZip.exe"" --path ""%V"""; Tasks: contextmenu
 

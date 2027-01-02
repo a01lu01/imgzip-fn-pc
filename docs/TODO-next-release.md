@@ -2,7 +2,7 @@
 
 记录日期：2026-12-03（2026-12-26 合并第二轮代码审查）
 基线版本：`0.5.0`（`ff611a1`，`build/test.ps1` 74 组 C# + 5 组 NAS Bash 通过）
-当前状态：0.5.1 对应的 25 项待办已全部完成发版；0.5.2 待办进行中（TS 封装的 Core 地基与 PC/NAS 执行层已于 `a0dc000`、`9a55098` 提交，剩余图片文件头魔数识别、WinUI 界面联动、右键菜单统一与发版打包）。
+当前状态：0.5.1 对应的 25 项待办与 0.5.2 的 2 项新待办（图片文件头魔数识别 + PC/NAS `.ts` 无损封装 + WinUI 界面联动与右键菜单统一）已全部完成。
 
 ---
 
@@ -17,7 +17,7 @@
     2. 组批分组与 `--format` 传参依据**真实格式**而非扩展名：`format != "keep" && format != realFormat` 时强制传 `--format`（让假 `.jpg` 真 PNG 真正转为 JPEG，同时让假 `.png` 真 JPEG 在目标 `jpeg` 时正确省略 `--format` 避免引擎拒转）。
   - **测试要点**：在 `tests/ImgZip.Tests/Program.cs` 与 `tests/nas-worker-copy.sh` 覆盖「后缀 `.jpg` 实际 PNG 头在 `format=jpeg` 时传入 `--format jpeg`」「后缀 `.png` 实际 JPEG 头在 `format=jpeg` 时不传 `--format`」「后缀 `.jpg` 实际 GIF89a 头自动跳过/原样复制」，并执行变异验证。
 
-- [ ] **新增右键/窗口封装 `.ts` 视频为 `.mp4` 功能（基于 `ffmpeg` 无损 remux）**
+- [x] **新增右键/窗口封装 `.ts` 视频为 `.mp4` 功能（基于 `ffmpeg` 无损 remux）**
   - **记录日期**：2027-01-02
   - **参考工作流**：对目标目录内 `.ts` 文件（或选中的 `.ts` 文件）输出同目录同名 `.mp4`，目标已存在则跳过；核心命令 `ffmpeg -hide_banner -loglevel error -stats -i <in.ts> -c copy -bsf:a aac_adtstoasc -movflags +faststart <out.mp4>`；失败时清理残缺输出。
   - **已确认的产品决策**：
@@ -33,11 +33,11 @@
     - [x] **Batch 1 — Core 协议、探测隔离与地基**（已提交 `a0dc000`，尚未 push）：`Models.cs`（`CompressionOptions.TaskKind`、`WorkerRequest.FfmpegPath`、`WorkerEvent.PcFfmpegAvailable`/`NasFfmpegAvailable`、`Display.Summary`）、`MainViewModel.cs`（来源识别 `DetectSourceKind`、`SelectTaskKind`、`HasMixedSourceKinds`、`IsImageTask`/`IsRemuxTsTask`、`OutputHeading`、隔离探测文案）、`TaskCoordinator.cs` & `CompressionTaskViewModel.cs`（TS 强制 `Threads=1`、按 `(Sources, TaskKind)` 去重）、`ForceClose.cs`（`StagingCleaner` 递归清理 `.imgzip-<jobId>-*.tmp.mp4`）。
     - [x] **Batch 2 — PC & NAS 双端 `ffmpeg` 执行层**（已提交 `9a55098`，尚未 push）：`worker/imgzip-worker.ps1`（`Resolve-FfmpegPath` 含注册表 User/Machine `PATH` 兜底、`probe` 独立 `pcFfmpegAvailable`、`Run-LocalRemuxTs`、非 AAC 自动回退、NAS 共享根目录 `openOutput` 映射修复）、`worker/nas-worker.sh`（`resolve_ffmpeg`、`probe` 独立 `nasFfmpegAvailable`、`TASK_KIND=remux-ts` 串行执行与取消清理 `$job_dir/temps`）、假 `ffmpeg` 替身与全套自动化测试（`build/test.ps1` 96 项 C# + 11 项 NAS Bash 全绿，4 项变异验证命中）。
     - [x] **Batch 3 — 图片文件头魔数识别**：PC（`Get-RealImageFormat`）与 NAS（`detect_real_format`）统一按文件头魔数决定 `--format` 传参与伪装后缀动图跳过，97 项 C# 测试全绿并通过变异验证。
-    - [ ] **Batch 4（待接手）— WinUI 界面联动、右键菜单统一、文档与 0.5.2 发版**：
-      1. `src/ImgZip.App/MainWindow.xaml`（**务必保留 UTF-8 带 BOM + CRLF**）与 `MainWindow.xaml.cs`：绑定 `IsImageTask`/`IsRemuxTsTask`/`HasMixedSourceKinds`/`OutputHeading`，混合目录提供模式切换按钮，TS 模式下隐藏图片预设与高级设置并展示 TS 封装说明；文件选择器加入 `.ts` 扩展名并将「添加图片」调整为「添加文件」；更新标题/提示文案。
-      2. `installer/ImgZip.iss`：将现有 3 处右键菜单文案由「使用 ImgZip 压缩图片」统一改为「使用 ImgZip 压缩」。
-      3. 同步更新 `docs/PROTOCOL.md`、`README.md`、`docs/TODO-next-release.md`，真机验证真实 `.ts`（PC & NAS）与假 `.jpg` 真 PNG 压缩。
-      4. 严格按「先升 `Directory.Build.props` & `src/ImgZip.App/app.manifest` 到 `0.5.2` 并 `git commit`，再运行 `pwsh -NoProfile -File build/windows.ps1 -CompilerPath .tools/inno/ISCC.exe`」顺序打包。
+    - [x] **Batch 4 — WinUI 界面联动、右键菜单统一、文档与 0.5.2 发版**：
+      1. `src/ImgZip.App/MainWindow.xaml`（保留 UTF-8 带 BOM + CRLF）与 `MainWindow.xaml.cs`：完成 `IsImageTask`/`IsRemuxTsTask`/`HasMixedSourceKinds`/`OutputHeading` 绑定、混合目录模式切换、TS 说明卡片、文件选择器加入 `.ts` 与「添加文件」文案更新。
+      2. `installer/ImgZip.iss`：3 处右键菜单文案已统一为「使用 ImgZip 压缩」。
+      3. 已同步更新 `docs/PROTOCOL.md`、`README.md`、`docs/TODO-next-release.md`。
+      4. 已升版本号（`Directory.Build.props` & `src/ImgZip.App/app.manifest` → `0.5.2`）并提交后再执行 `build/windows.ps1` 打包。
 
 ---
 

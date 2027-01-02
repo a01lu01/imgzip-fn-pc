@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     private bool showingClose;
     private bool synchronizingTheme;
     private bool synchronizingEngine;
+    private bool synchronizingTaskKind;
 
     private readonly (int X, int Y)? cascadeOffset;
     private readonly CompressionTaskViewModel? recoveredTask;
@@ -33,7 +34,7 @@ public sealed partial class MainWindow : Window
         ViewModel = new MainViewModel(worker, store, Path.Combine(AppContext.BaseDirectory, "bin", "caesiumclt.exe"), action => DispatcherQueue.TryEnqueue(() => action()), null, coordinator);
         InitializeComponent();
         Root.DataContext = ViewModel;
-        Title = "ImgZip · 图片压缩";
+        Title = "ImgZip · 图片压缩与 TS 封装";
         // 系统绘制的标准标题栏在深色下不受我们控制（DWM 属性在此环境无效），改为自绘标题栏。
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
@@ -42,6 +43,7 @@ public sealed partial class MainWindow : Window
         {
             if (e.PropertyName == nameof(ViewModel.Config)) ApplyTheme();
             else if (e.PropertyName is nameof(ViewModel.EngineIndex) or nameof(ViewModel.NasEligible) or nameof(ViewModel.CanEdit)) SyncEngineButtons();
+            if (e.PropertyName is nameof(ViewModel.TaskKind) or nameof(ViewModel.HasMixedSourceKinds) or nameof(ViewModel.CanEdit)) SyncTaskKindButtons();
         };
         Root.ActualThemeChanged += (_, _) => ApplyCaptionTheme();
     }
@@ -54,6 +56,7 @@ public sealed partial class MainWindow : Window
         {
             await ViewModel.InitializeAsync(); ApplyTheme();
             SyncEngineButtons();
+            SyncTaskKindButtons();
             if (recoveredTask is not null) ViewModel.ClaimRecoveredTask(recoveredTask);
             else if (initialPaths.Length > 0) await ViewModel.SetSourcesAsync(initialPaths);
             onInitialized?.Invoke();
@@ -169,7 +172,7 @@ public sealed partial class MainWindow : Window
     private async void Files_Click(object sender, RoutedEventArgs e) => await Safe(async () =>
     {
         var picker = new FileOpenPicker(); InitializePicker(picker);
-        foreach (var extension in new[] { ".jpg", ".jpeg", ".png", ".webp" }) picker.FileTypeFilter.Add(extension);
+        foreach (var extension in new[] { ".jpg", ".jpeg", ".png", ".webp", ".ts" }) picker.FileTypeFilter.Add(extension);
         var files = await picker.PickMultipleFilesAsync();
         if (files.Count > 0) await ViewModel.SetSourcesAsync(files.Select(file => file.Path));
     });
@@ -182,7 +185,7 @@ public sealed partial class MainWindow : Window
     private void Source_DragOver(object sender, DragEventArgs e)
     {
         e.AcceptedOperation = ViewModel.CanEdit && e.DataView.Contains(StandardDataFormats.StorageItems) ? DataPackageOperation.Copy : DataPackageOperation.None;
-        e.DragUIOverride.Caption = "作为压缩来源";
+        e.DragUIOverride.Caption = "作为处理来源";
     }
     private async void Source_Drop(object sender, DragEventArgs e) => await Safe(async () =>
     {
@@ -243,6 +246,25 @@ public sealed partial class MainWindow : Window
         }
         SyncEngineButtons();
     }
+    private void SyncTaskKindButtons()
+    {
+        synchronizingTaskKind = true;
+        try
+        {
+            TaskImageButton.IsChecked = ViewModel.IsImageTask;
+            TaskRemuxTsButton.IsChecked = ViewModel.IsRemuxTsTask;
+            TaskImageButton.IsEnabled = ViewModel.CanEdit;
+            TaskRemuxTsButton.IsEnabled = ViewModel.CanEdit;
+        }
+        finally { synchronizingTaskKind = false; }
+    }
+    private void TaskKindButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (synchronizingTaskKind) return;
+        var kind = (sender as FrameworkElement)?.Tag as string == "remux-ts" ? "remux-ts" : "image";
+        ViewModel.SelectTaskKind(kind);
+        SyncTaskKindButtons();
+    }
     private async void Theme_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!loaded || synchronizingTheme) return;
@@ -269,7 +291,7 @@ public sealed partial class MainWindow : Window
     {
         var dialog = new ContentDialog
         {
-            XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, Title = "未完成的图片", CloseButtonText = "关闭",
+            XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, Title = ViewModel.IsRemuxTsTask ? "未完成的视频" : "未完成的图片", CloseButtonText = "关闭",
             Content = new ScrollViewer { MaxHeight = 350, Content = new TextBlock { Text = string.Join("\n\n", failures), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true } }
         };
         await dialog.ShowAsync();

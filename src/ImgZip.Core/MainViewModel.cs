@@ -26,8 +26,8 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool hasMixedSourceKinds;
     [ObservableProperty] private string state = "empty";
     [ObservableProperty] private string message = "";
-    [ObservableProperty] private string sourceTitle = "将图片或文件夹拖到这里";
-    [ObservableProperty] private string sourcePath = "支持 JPG、PNG、WebP（自动跳过动图）";
+    [ObservableProperty] private string sourceTitle = "将文件或文件夹拖到这里";
+    [ObservableProperty] private string sourcePath = "支持 JPG、PNG、WebP（自动跳过动图）及 TS 视频封装";
     [ObservableProperty] private string sourceSummary = "添加来源后开始";
     [ObservableProperty] private string outputPath = "选择来源后自动生成";
     [ObservableProperty] private string openOutputPath = "";
@@ -392,7 +392,7 @@ public partial class MainViewModel : ObservableObject
     {
         if (!CanEdit) return;
         sources = []; FolderSource = false; TaskKind = "image"; HasMixedSourceKinds = false; taskKindPinnedByUser = false;
-        State = "empty"; SourceTitle = "将图片或文件夹拖到这里"; SourcePath = "支持 JPG、PNG、WebP（自动跳过动图）及 TS 视频封装";
+        State = "empty"; SourceTitle = "将文件或文件夹拖到这里"; SourcePath = "支持 JPG、PNG、WebP（自动跳过动图）及 TS 视频封装";
         SourceSummary = "添加来源后开始"; OutputPath = "选择来源后自动生成"; ResultSummary = "原始图片保持不变"; Message = "";
         fallbackNotice = ""; OnPropertyChanged(nameof(FallbackNotice)); OnPropertyChanged(nameof(HasFallbackNotice));
         if (probeCompleted) UpdateEngineStatus();

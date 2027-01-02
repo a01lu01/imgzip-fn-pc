@@ -7,13 +7,13 @@
     <Border x:Name="AppTitleBar" Grid.Row="0" Height="32" Background="{ThemeResource WindowBrush}" BorderBrush="{ThemeResource BorderBrush}" BorderThickness="0,0,0,1">
       <StackPanel Orientation="Horizontal" Spacing="8" Margin="12,0,0,0" VerticalAlignment="Center">
         <Image x:Name="AppTitleIcon" Width="16" Height="16" Stretch="Uniform" Source="Assets/app-icon.png" />
-        <TextBlock Text="ImgZip · 图片压缩" FontSize="12" Foreground="{ThemeResource TextBrush}" VerticalAlignment="Center" />
+        <TextBlock Text="ImgZip · 图片压缩与 TS 封装" FontSize="12" Foreground="{ThemeResource TextBrush}" VerticalAlignment="Center" />
       </StackPanel>
     </Border>
     <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" Visibility="{Binding ShowDraft, Converter={StaticResource BoolVisibility}}">
       <StackPanel Margin="26,18,26,18" Spacing="12">
         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-          <StackPanel Spacing="4"><TextBlock Text="图片压缩" FontSize="24" FontWeight="SemiBold" /><TextBlock Text="保留珍贵瞬间，腾出更多空间。" Style="{StaticResource SecondaryText}" /></StackPanel>
+          <StackPanel Spacing="4"><TextBlock Text="图片压缩 · TS 封装" FontSize="24" FontWeight="SemiBold" /><TextBlock Text="保留珍贵瞬间，腾出更多空间。" Style="{StaticResource SecondaryText}" /></StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
             <ComboBox x:Name="ThemeSelector" SelectedIndex="0" SelectionChanged="Theme_Changed" AutomationProperties.Name="外观主题" MinWidth="110"><ComboBoxItem Content="跟随系统" /><ComboBoxItem Content="浅色" /><ComboBoxItem Content="深色" /></ComboBox>
             <Button Click="Settings_Click" IsEnabled="{Binding CanEdit}" Background="Transparent" BorderThickness="0" Padding="8" ToolTipService.ToolTip="设置" AutomationProperties.Name="打开设置"><FontIcon Glyph="&#xE713;" FontSize="16" /></Button>
@@ -27,20 +27,39 @@
               <Grid.ColumnDefinitions><ColumnDefinition Width="40" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
               <Border Background="{ThemeResource SelectedBrush}" CornerRadius="7" Width="40" Height="40" VerticalAlignment="Center"><FontIcon Glyph="&#xE8B7;" FontSize="24" Foreground="{ThemeResource AccentTextBrush}" /></Border>
               <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center"><TextBlock Text="{Binding SourceTitle}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" /><TextBlock Text="{Binding SourceSummary}" Style="{StaticResource SecondaryText}" /><TextBlock Text="{Binding SourcePath}" FontSize="11" Foreground="{ThemeResource SubtextBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding SourcePath}" /></StackPanel>
-              <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"><Button Content="添加图片" IsEnabled="{Binding CanEdit}" Click="Files_Click" FontSize="12" Padding="10,6" /><Button Content="选择文件夹" IsEnabled="{Binding CanEdit}" Click="Folder_Click" FontSize="12" Padding="10,6" /></StackPanel>
+              <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"><Button Content="添加文件" IsEnabled="{Binding CanEdit}" Click="Files_Click" FontSize="12" Padding="10,6" /><Button Content="选择文件夹" IsEnabled="{Binding CanEdit}" Click="Folder_Click" FontSize="12" Padding="10,6" /></StackPanel>
             </Grid>
           </Border>
           <StackPanel Orientation="Horizontal" Spacing="18">
-            <CheckBox Content="复制其他文件" IsEnabled="{Binding CanCopySkippedFiles}" IsChecked="{Binding CopySkippedFiles, Mode=OneWay}" Click="CopySkippedFiles_Click" FontSize="12" MinHeight="26" />
+            <CheckBox Content="复制其他文件" IsEnabled="{Binding CanCopySkippedFiles}" IsChecked="{Binding CopySkippedFiles, Mode=OneWay}" Click="CopySkippedFiles_Click" FontSize="12" MinHeight="26" Visibility="{Binding IsImageTask, Converter={StaticResource BoolVisibility}}" />
             <CheckBox Content="包含子文件夹" IsEnabled="{Binding CanEdit}" IsChecked="{Binding Recurse, Mode=TwoWay}" FontSize="12" MinHeight="26" />
           </StackPanel>
-          <TextBlock Text="压缩预设" Style="{StaticResource SectionHeading}" />
-          <Grid ColumnSpacing="8">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-            <ToggleButton Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding JpegSelected}" Tag="archive-jpeg" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="JPG" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="收藏 JPEG" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="90 质量 · 4000 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
-            <ToggleButton Grid.Column="1" Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding WebpSelected}" Tag="archive-webp" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="WEBP" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="收藏 WebP" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="90 质量 · 4000 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
-            <ToggleButton Grid.Column="2" Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding ShareSelected}" Tag="webp-share" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="WEBP" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="分享 WebP" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="80 质量 · 2560 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
-          </Grid>
+          <Border Style="{StaticResource Surface}" Padding="13,10" Visibility="{Binding HasMixedSourceKinds, Converter={StaticResource BoolVisibility}}">
+            <Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="22" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <FontIcon Glyph="&#xE8AB;" FontSize="19" Foreground="{ThemeResource SubtextBrush}" />
+              <StackPanel Grid.Column="1" Spacing="3"><TextBlock Text="处理模式" FontSize="13" /><TextBlock Text="当前来源同时包含图片与 TS 视频，请选择本次任务类型" Style="{StaticResource SecondaryText}" /></StackPanel>
+              <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" AutomationProperties.Name="处理模式">
+                <ToggleButton x:Name="TaskImageButton" Content="图片压缩" Tag="image" Style="{StaticResource SegmentLeftButton}" Click="TaskKindButton_Click" />
+                <ToggleButton x:Name="TaskRemuxTsButton" Content="TS 封装" Tag="remux-ts" Style="{StaticResource SegmentRightButton}" Click="TaskKindButton_Click" />
+              </StackPanel>
+            </Grid>
+          </Border>
+          <StackPanel Spacing="8" Visibility="{Binding IsImageTask, Converter={StaticResource BoolVisibility}}">
+            <TextBlock Text="压缩预设" Style="{StaticResource SectionHeading}" />
+            <Grid ColumnSpacing="8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <ToggleButton Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding JpegSelected}" Tag="archive-jpeg" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="JPG" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="收藏 JPEG" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="90 质量 · 4000 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
+              <ToggleButton Grid.Column="1" Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding WebpSelected}" Tag="archive-webp" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="WEBP" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="收藏 WebP" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="90 质量 · 4000 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
+              <ToggleButton Grid.Column="2" Style="{StaticResource PresetButton}" IsEnabled="{Binding CanEdit}" IsChecked="{Binding ShareSelected}" Tag="webp-share" Click="Preset_Click"><StackPanel Spacing="3"><TextBlock Text="WEBP" FontSize="10" Foreground="{ThemeResource AccentTextBrush}" /><TextBlock Text="分享 WebP" FontSize="13" FontWeight="SemiBold" /><TextBlock Text="80 质量 · 2560 px" Style="{StaticResource SecondaryText}" /></StackPanel></ToggleButton>
+            </Grid>
+          </StackPanel>
+          <Border Style="{StaticResource Surface}" Padding="13,10" Visibility="{Binding IsRemuxTsTask, Converter={StaticResource BoolVisibility}}">
+            <StackPanel Spacing="6">
+              <TextBlock Text="TS 无损封装（FFmpeg）" FontSize="13" FontWeight="SemiBold" />
+              <TextBlock Text="调用系统 PATH 中的 ffmpeg 将 .ts 无损封装为同目录同名 .mp4（-c copy · faststart），已存在同名 .mp4 自动跳过，原 .ts 保持不变；单任务顺序封装保护磁盘 I/O。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" />
+              <CheckBox Content="仅预演（只统计待封装列表，不生成 MP4）" IsEnabled="{Binding CanEdit}" IsChecked="{Binding DryRun, Mode=TwoWay}" FontSize="12" MinHeight="26" />
+            </StackPanel>
+          </Border>
           <Border Style="{StaticResource Surface}" Padding="13,10">
             <Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="22" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
               <FontIcon Glyph="&#xE7F4;" FontSize="19" Foreground="{ThemeResource SubtextBrush}" />
@@ -51,7 +70,7 @@
               </StackPanel>
             </Grid>
           </Border>
-          <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsEnabled="{Binding CanEdit}" IsExpanded="{Binding AdvancedExpanded, Mode=TwoWay}">
+          <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsEnabled="{Binding CanEdit}" IsExpanded="{Binding AdvancedExpanded, Mode=TwoWay}" Visibility="{Binding IsImageTask, Converter={StaticResource BoolVisibility}}">
             <Expander.Header><StackPanel Spacing="2"><TextBlock Text="高级设置" FontSize="13" /><TextBlock Text="{Binding AdvancedSummary}" Style="{StaticResource SecondaryText}" /></StackPanel></Expander.Header>
             <StackPanel Spacing="13">
               <Grid ColumnSpacing="16" RowSpacing="12">
@@ -68,7 +87,7 @@
             </StackPanel>
           </Expander>
         </StackPanel>
-        <Grid ColumnSpacing="10" Margin="2,0"><Grid.ColumnDefinitions><ColumnDefinition Width="20" /><ColumnDefinition Width="*" /><ColumnDefinition Width="20" /></Grid.ColumnDefinitions><FontIcon Glyph="&#xE8B7;" FontSize="16" Foreground="{ThemeResource SubtextBrush}" /><StackPanel Grid.Column="1" Spacing="2"><TextBlock Text="输出到新文件夹" FontSize="12" /><TextBlock Text="{Binding OutputPath}" FontSize="11" Foreground="{ThemeResource SubtextBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding OutputPath}" /></StackPanel><FontIcon Grid.Column="2" Glyph="&#xEA18;" FontSize="16" Foreground="{ThemeResource SuccessBrush}" /></Grid>
+        <Grid ColumnSpacing="10" Margin="2,0"><Grid.ColumnDefinitions><ColumnDefinition Width="20" /><ColumnDefinition Width="*" /><ColumnDefinition Width="20" /></Grid.ColumnDefinitions><FontIcon Glyph="&#xE8B7;" FontSize="16" Foreground="{ThemeResource SubtextBrush}" /><StackPanel Grid.Column="1" Spacing="2"><TextBlock Text="{Binding OutputHeading}" FontSize="12" /><TextBlock Text="{Binding OutputPath}" FontSize="11" Foreground="{ThemeResource SubtextBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding OutputPath}" /></StackPanel><FontIcon Grid.Column="2" Glyph="&#xEA18;" FontSize="16" Foreground="{ThemeResource SuccessBrush}" /></Grid>
       </StackPanel>
     </ScrollViewer>
     <Border Grid.Row="2" BorderBrush="{ThemeResource BorderBrush}" BorderThickness="0,1,0,0" Background="{ThemeResource WindowBrush}" Padding="26,12">
