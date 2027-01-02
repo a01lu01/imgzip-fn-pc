@@ -300,7 +300,7 @@ public sealed class TaskCoordinator
         task.ResultSummary = "任务已中断";
         // 进程已确认死亡，它留下的暂存目录确定没有读者，顺手收掉。
         // 崩溃退出时 worker 的 finally 不会执行，这些半成品会一直躺在输出目录里。
-        var staging = StagingCleaner.SweepSources(task.Request.Sources, task.JobId);
+        var staging = StagingCleaner.SweepSources(task.Request.Sources, task.JobId, task.Request.Options.TaskKind);
         if (staging.Count > 0)
             task.Message += $"\n有 {staging.Count} 个半成品暂存目录无法删除，请手动清理。";
         task.Apply(new()
@@ -344,7 +344,7 @@ public sealed class TaskCoordinator
         CompressionTaskViewModel? task = null;
         await UpdateTasksAsync(async () =>
         {
-            if (TryFocusDuplicate(request.Sources, owner)) return;
+            if (TryFocusDuplicate(request.Sources, request.Options.TaskKind, owner)) return;
             task = new(request, engineIndex);
             taskIndex[task.JobId] = task; Tasks.Insert(0, task); AttachTask(task, owner);
             try { await taskStore.SaveAsync(Record(task, "queued")); }
@@ -368,10 +368,11 @@ public sealed class TaskCoordinator
             return Task.CompletedTask;
         });
     }
-    private bool TryFocusDuplicate(string[] requested, Attachment? owner)
+    private bool TryFocusDuplicate(string[] requested, string taskKind, Attachment? owner)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var existing = Tasks.FirstOrDefault(t => !t.TerminalConfirmed
+            && string.Equals(t.Request.Options.TaskKind, taskKind, StringComparison.Ordinal)
             && t.Request.Sources.Select(Path.GetFullPath).OrderBy(p => p, comparer)
                 .SequenceEqual(requested.Select(Path.GetFullPath).OrderBy(p => p, comparer), comparer));
         if (existing is null) return false;
@@ -403,17 +404,23 @@ public sealed class TaskCoordinator
                 }
                 task.OwnsSlot = true;
                 task.QueueReason = "";
+                var isRemuxTs = task.Request.Options.TaskKind == "remux-ts";
                 var cores = Math.Clamp(Environment.ProcessorCount, 1, 64);
                 var activePc = taskIndex.Values.Count(t => t.OwnsSlot && t.EngineIndex == 0);
-                var threads = task.EngineIndex == 1
-                    ? EffectiveNasConcurrency
-                    : Math.Max(1, cores / Math.Min(Math.Max(activePc, 1), EffectivePcConcurrency));
+                // TS 封装是纯顺序磁盘 I/O，单任务强制串行（threads=1），避免机械盘 NAS 或本机磁头/IO 互踩。
+                var threads = isRemuxTs
+                    ? 1
+                    : task.EngineIndex == 1
+                        ? EffectiveNasConcurrency
+                        : Math.Max(1, cores / Math.Min(Math.Max(activePc, 1), EffectivePcConcurrency));
                 task.Request = task.Request with { Options = task.Request.Options with { Threads = threads } };
                 var hardware = Math.Min(NasCores > 0 ? NasCores : 4, 4);
                 var detected = NasCores > 0 ? $"NAS {NasCores} 核" : "NAS 核数待探测";
-                task.ConcurrencyText = task.EngineIndex == 1
-                    ? $"NAS 并发 {threads}（上限 {hardware}，{detected}）"
-                    : $"PC 任务并发 {threads}";
+                task.ConcurrencyText = isRemuxTs
+                    ? (task.EngineIndex == 1 ? "NAS 串行封装（I/O 保护）" : "PC 顺序封装")
+                    : task.EngineIndex == 1
+                        ? $"NAS 并发 {threads}（上限 {hardware}，{detected}）"
+                        : $"PC 任务并发 {threads}";
                 task.State = "preparing";
                 try
                 {
@@ -593,7 +600,12 @@ public sealed class TaskCoordinator
             }
             terminated++;
             if (task.EngineIndex == 0)
-                cleanupErrors.AddRange(StagingCleaner.Clean(task.OutputPath, task.JobId));
+            {
+                if (task.Request.Options.TaskKind == "remux-ts" && !Directory.Exists(task.OutputPath))
+                    cleanupErrors.AddRange(StagingCleaner.SweepSources(task.Request.Sources, task.JobId, "remux-ts"));
+                else
+                    cleanupErrors.AddRange(StagingCleaner.Clean(task.OutputPath, task.JobId));
+            }
             await UpdateTasksAsync(async () =>
             {
                 task.CancelQueue();

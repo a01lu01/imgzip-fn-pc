@@ -12,14 +12,17 @@ public partial class CompressionTaskViewModel : ObservableObject
         Request = request;
         EngineIndex = engineIndex;
         EngineName = engineIndex == 1 ? "NAS" : "本机 PC";
+        var isRemuxTs = request.Options.TaskKind == "remux-ts";
         SourceTitle = request.Sources.Length > 1
-            ? $"{request.Sources.Length} 张图片"
+            ? isRemuxTs ? $"{request.Sources.Length} 个 TS 视频" : $"{request.Sources.Length} 张图片"
             : Path.GetFileName(request.Sources[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (string.IsNullOrWhiteSpace(SourceTitle)) SourceTitle = string.Join("; ", request.Sources);
         CreatedAt = createdAt ?? DateTimeOffset.Now;
-        ConcurrencyText = engineIndex == 1
-            ? $"NAS 并发 {Math.Min(Math.Max(request.Options.Threads, 1), 4)}（硬上限 4）"
-            : $"PC 任务并发 {request.Options.Threads}";
+        ConcurrencyText = isRemuxTs
+            ? (engineIndex == 1 ? "NAS 串行封装（I/O 保护）" : "PC 顺序封装")
+            : engineIndex == 1
+                ? $"NAS 并发 {Math.Min(Math.Max(request.Options.Threads, 1), 4)}（硬上限 4）"
+                : $"PC 任务并发 {request.Options.Threads}";
         Failures.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasFailures));
     }
     public WorkerRequest Request { get; internal set; }
@@ -28,6 +31,7 @@ public partial class CompressionTaskViewModel : ObservableObject
     public string SourceTitle { get; }
     public DateTimeOffset CreatedAt { get; }
     public string JobId => Request.JobId;
+    public bool IsRemuxTs => Request.Options.TaskKind == "remux-ts";
     public ObservableCollection<string> Failures { get; } = [];
     /// <summary>终态已确认；此后忽略迟到的 unknown 等事件（与既有单任务语义一致）。</summary>
     public bool TerminalConfirmed { get; internal set; }
@@ -113,9 +117,10 @@ public partial class CompressionTaskViewModel : ObservableObject
     public string CopyProgressText => CopyTotal == 0 ? "" : $"其他文件 {CopyCompleted} / {CopyTotal} · {Display.Bytes(CopiedBytes)}";
     public string StateTitle => State switch
     {
-        "queued" => "排队中", "awaitingResume" => "等待手动继续", "preparing" => "正在准备…", "running" => "正在压缩…", "cancelling" => "正在取消…",
+        "queued" => "排队中", "awaitingResume" => "等待手动继续", "preparing" => "正在准备…",
+        "running" => IsRemuxTs ? "正在封装…" : "正在压缩…", "cancelling" => "正在取消…",
         "cancelled" => "已取消", "succeeded" => "已完成", "partial" => "部分未完成", "failed" => "未完成",
-        "dryRun" => "预演完成", "emptyResult" => "没有可压缩的图片", "unknown" => "状态待确认", _ => State
+        "dryRun" => "预演完成", "emptyResult" => IsRemuxTs ? "没有可封装的 TS 视频" : "没有可压缩的图片", "unknown" => "状态待确认", _ => State
     };
 
     protected override void OnPropertyChanged(PropertyChangedEventArgs e)
@@ -176,7 +181,7 @@ public partial class CompressionTaskViewModel : ObservableObject
             CopyTotal = e.CopyTotal; CopyCompleted = e.CopyCompleted; CopiedBytes = e.CopiedBytes;
             if (!string.IsNullOrEmpty(e.Output)) OutputPath = e.Output;
             OpenOutputPath = Request.Engine == "pc" ? e.Output : e.OpenOutput;
-            ResultSummary = Display.Summary(e);
+            ResultSummary = Display.Summary(e, Request.Options.TaskKind);
             Message = string.IsNullOrWhiteSpace(resourceNote) ? e.Message : $"{e.Message}\n{resourceNote}".Trim();
             if (State != "unknown") { TerminalConfirmed = true; FinalResult = e; }
         }

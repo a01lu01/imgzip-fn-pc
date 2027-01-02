@@ -671,6 +671,116 @@ await Test("source validation rejects drive root and AdvancedSummary handles NaN
     vm.Pixels = double.NaN;
     Check(!vm.AdvancedSummary.Contains("NaN", StringComparison.Ordinal), $"AdvancedSummary rendered NaN: '{vm.AdvancedSummary}'");
 });
+await Test("remux-ts options, legacy defaults, and Display.Summary", () =>
+{
+    var legacy = Wire.Decode<CompressionOptions>("""{"format":"jpeg","quality":90}""");
+    Check(legacy.TaskKind == "image", $"Legacy options should default to image, got '{legacy.TaskKind}'");
+    Check((new CompressionOptions { TaskKind = "remux-ts", Format = "invalid" }).Validate() is null, "remux-ts should not be blocked by image-only fields");
+    Check((new CompressionOptions { TaskKind = "bogus" }).Validate() is not null, "Invalid TaskKind accepted");
+    var id = Guid.NewGuid().ToString("N");
+    var remuxDone = WorkerEvent.Parse(Wire.Encode(new WorkerEvent { JobId = id, Type = "finished", State = "succeeded", Total = 2, Completed = 2, Succeeded = 2, Skipped = 1, BeforeBytes = 10_000_000, AfterBytes = 9_950_000 }), id);
+    var summary = Display.Summary(remuxDone, "remux-ts");
+    Check(summary.Contains("封装体积") && !summary.Contains("节省") && !summary.Contains("增加"), $"Unexpected remux summary: {summary}");
+    var remuxDry = WorkerEvent.Parse(Wire.Encode(new WorkerEvent { JobId = id, Type = "finished", State = "dryRun", Total = 3, Skipped = 1, DryRun = true }), id);
+    Check(Display.Summary(remuxDry, "remux-ts").Contains("TS 视频"), "Remux dryRun summary missing TS label");
+    return Task.CompletedTask;
+});
+await Test("source kind detection, mode switch, and isolated ffmpeg probe readiness", async () =>
+{
+    var tsDir = Path.Combine(scratch, "ts-only-dir");
+    Directory.CreateDirectory(tsDir);
+    await File.WriteAllTextAsync(Path.Combine(tsDir, "clip.ts"), "ts");
+    var mixedDir = Path.Combine(scratch, "mixed-media-dir");
+    Directory.CreateDirectory(mixedDir);
+    await File.WriteAllTextAsync(Path.Combine(mixedDir, "clip.ts"), "ts");
+    await File.WriteAllTextAsync(Path.Combine(mixedDir, "photo.jpg"), "jpg");
+
+    var mock = new FakeWorker { PcAvailable = true, PcFfmpegAvailable = false, NasAvailable = true, NasFfmpegAvailable = false };
+    var store = new ConfigStore(Path.Combine(scratch, "remux-probe"));
+    await store.SaveAsync(new AppConfig { Server = "nas.local", User = "nas", KeyPath = "C:\\key", NasHosts = ["nas.local"], EngineMode = "auto" });
+    var vm = new MainViewModel(mock, store, "unused");
+    await vm.InitializeAsync();
+
+    // 纯 TS 目录自动切为 remux-ts；此时 PC 有 caesiumclt 但缺 ffmpeg，应禁用开始按钮（预演时放行）
+    await vm.SetSourcesAsync([tsDir]);
+    Check(vm.IsRemuxTsTask && !vm.HasMixedSourceKinds, $"Pure TS folder not detected: kind={vm.TaskKind}, mixed={vm.HasMixedSourceKinds}");
+    Check(vm.StartText == "开始封装" && vm.OutputHeading == "输出到源目录" && !vm.CanCopySkippedFiles, "TS draft presentation mismatch");
+    Check(!vm.CanStart && vm.EngineStatus.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase), $"PC without ffmpeg should block TS start: canStart={vm.CanStart}, status={vm.EngineStatus}");
+    vm.DryRun = true;
+    Check(vm.CanStart && vm.StartText == "开始预演", "DryRun should still allow TS start without ffmpeg");
+    vm.DryRun = false;
+
+    // 反转能力位：缺 caesiumclt 但有 ffmpeg → TS 允许启动，切回图片被挡住
+    mock.PcAvailable = false; mock.PcFfmpegAvailable = true;
+    await vm.SetSourcesAsync([mixedDir]);
+    Check(vm.IsImageTask && vm.HasMixedSourceKinds, $"Mixed folder detection mismatch: kind={vm.TaskKind}, mixed={vm.HasMixedSourceKinds}");
+    Check(!vm.CanStart, "Image mode should stay blocked when caesiumclt is missing");
+    vm.SelectTaskKind("remux-ts");
+    Check(vm.IsRemuxTsTask && vm.CanStart && vm.EngineStatus.Contains("FFmpeg 就绪"), $"Switching to TS should become ready: canStart={vm.CanStart}, status={vm.EngineStatus}");
+
+    // NAS 探测隔离：NAS 有 caesiumclt 但缺 ffmpeg，TS 模式提示缺 ffmpeg，切回图片仍显示就绪
+    await vm.SetSourcesAsync([@"\\nas.local\video\movie.ts"]);
+    Check(vm.IsRemuxTsTask && vm.EngineIndex == 1 && vm.EngineStatus.Contains("未检测到 ffmpeg"), $"NAS missing ffmpeg not reported: '{vm.EngineStatus}'");
+    vm.SelectTaskKind("image");
+    Check(vm.EngineStatus.Contains("NAS 引擎就绪"), $"NAS image readiness should remain unaffected: '{vm.EngineStatus}'");
+});
+await Test("remux-ts forces single-thread serial I/O and coexists with image task on same folder", async () =>
+{
+    var dir = Path.Combine(scratch, "coexist-dir");
+    Directory.CreateDirectory(dir);
+    await File.WriteAllTextAsync(Path.Combine(dir, "a.jpg"), "jpg");
+    await File.WriteAllTextAsync(Path.Combine(dir, "b.ts"), "ts");
+    var mock = new FakeWorker { HoldRuns = true, RunState = "succeeded", NasCores = 4 };
+    var store = new ConfigStore(Path.Combine(scratch, "remux-coord"));
+    await store.SaveAsync(new AppConfig { PcConcurrency = 2, NasConcurrency = 4 });
+    var imgVm = new MainViewModel(mock, store, "unused");
+    await imgVm.InitializeAsync();
+    await imgVm.SetSourcesAsync([dir]);
+    var imgRun = imgVm.StartAsync();
+
+    var tsVm = new MainViewModel(mock, store, "unused", null, null, imgVm.Coordinator);
+    await tsVm.InitializeAsync();
+    await tsVm.SetSourcesAsync([dir]);
+    tsVm.SelectTaskKind("remux-ts");
+    var tsRun = tsVm.StartAsync();
+
+    await WaitUntilAsync(() => mock.RunRequests.Count == 2, $"Expected both image and remux-ts tasks to dispatch, got {mock.RunRequests.Count}");
+    var tsReq = mock.RunRequests.Single(r => r.Options.TaskKind == "remux-ts");
+    Check(tsReq.Options.Threads == 1 && !tsReq.Options.CopySkippedFiles, $"remux-ts options wrong: threads={tsReq.Options.Threads}, copy={tsReq.Options.CopySkippedFiles}");
+    Check(tsVm.CurrentTask?.ConcurrencyText.Contains("顺序封装") == true, $"Unexpected concurrency text: '{tsVm.CurrentTask?.ConcurrencyText}'");
+
+    // 同一目录同 TaskKind 仍应被去重拦截
+    var dupVm = new MainViewModel(mock, store, "unused", null, null, imgVm.Coordinator);
+    await dupVm.InitializeAsync();
+    await dupVm.SetSourcesAsync([dir]);
+    dupVm.SelectTaskKind("remux-ts");
+    await dupVm.StartAsync();
+    Check(dupVm.Message.Contains("已在任务列表中"), $"Duplicate remux-ts was not rejected: '{dupVm.Message}'");
+
+    mock.ReleaseRuns();
+    await Task.WhenAll(imgRun, tsRun);
+});
+await Test("StagingCleaner sweeps recursive .tmp.mp4 for remux-ts without touching other jobs or final mp4", async () =>
+{
+    var dir = Path.Combine(scratch, "clean-ts");
+    var sub = Path.Combine(dir, "sub");
+    Directory.CreateDirectory(sub);
+    var jobId = "11111111111111111111111111111111";
+    var otherId = "22222222222222222222222222222222";
+    var mineRoot = Path.Combine(dir, $".imgzip-{jobId}-0.tmp.mp4");
+    var mineSub = Path.Combine(sub, $".imgzip-{jobId}-1.tmp.mp4");
+    var otherTmp = Path.Combine(sub, $".imgzip-{otherId}-0.tmp.mp4");
+    var finalMp4 = Path.Combine(sub, "movie.mp4");
+    await File.WriteAllTextAsync(mineRoot, "half");
+    await File.WriteAllTextAsync(mineSub, "half");
+    await File.WriteAllTextAsync(otherTmp, "other");
+    await File.WriteAllTextAsync(finalMp4, "done");
+
+    var errors = StagingCleaner.SweepSources([dir], jobId, "remux-ts");
+    Check(errors.Count == 0, "Unexpected cleanup errors");
+    Check(!File.Exists(mineRoot) && !File.Exists(mineSub), "Target job .tmp.mp4 files were not cleaned");
+    Check(File.Exists(otherTmp) && File.Exists(finalMp4), "StagingCleaner deleted unrelated files");
+});
 Console.WriteLine($"\n{checks} checks passed. No visual or interactive browser/Windows validation performed.");
 Console.WriteLine("Evidence: " + scratch);
 
@@ -687,13 +797,17 @@ sealed class FakeWorker : IWorkerClient
     public int MaxActiveRuns;
     public int ActiveNas;
     public int MaxActiveNas;
+    public bool PcAvailable { get; set; } = true;
+    public bool NasAvailable { get; set; } = true;
+    public bool PcFfmpegAvailable { get; set; } = true;
+    public bool NasFfmpegAvailable { get; set; } = true;
     public int NasCores { get; set; } = 4;
     public long NasMemoryMb { get; set; } = 4096;
     private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public void ReleaseRuns() => release.TrySetResult();
     public async Task ExecuteAsync(WorkerRequest request, Action<WorkerEvent> onEvent)
     {
-        if (request.Operation == "probe") { onEvent(new() { JobId = request.JobId, Type = "probe", PcAvailable = true, NasAvailable = true, Connected = true, NasCores = NasCores, NasMemoryMb = NasMemoryMb }); return; }
+        if (request.Operation == "probe") { onEvent(new() { JobId = request.JobId, Type = "probe", PcAvailable = PcAvailable, NasAvailable = NasAvailable, PcFfmpegAvailable = PcFfmpegAvailable, NasFfmpegAvailable = NasFfmpegAvailable, Connected = true, NasCores = NasCores, NasMemoryMb = NasMemoryMb }); return; }
         JobId = request.JobId;
         if (request.Operation == "cancel") { onEvent(new() { JobId = request.JobId, Type = "finished", State = "cancelled" }); return; }
         if (request.Operation == "inspect") { onEvent(new() { JobId = request.JobId, Type = "finished", State = "succeeded" }); return; }

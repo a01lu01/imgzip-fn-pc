@@ -55,6 +55,8 @@ public sealed record AppConfig
 
 public sealed record CompressionOptions
 {
+    /// <summary>任务类型：image（图片压缩）或 remux-ts（TS 无损重封装为 MP4）。</summary>
+    public string TaskKind { get; init; } = "image";
     public string Preset { get; init; } = "archive-jpeg";
     public string Format { get; init; } = "jpeg";
     public int Quality { get; init; } = 90;
@@ -76,12 +78,14 @@ public sealed record CompressionOptions
     };
     public string? Validate()
     {
+        if (TaskKind is not ("image" or "remux-ts")) return "任务类型无效。";
+        if (Threads is < 1 or > 64) return "线程数需为 1–64。";
+        if (TaskKind == "remux-ts") return null;
         if (Format is not ("keep" or "jpeg" or "webp" or "png")) return "输出格式无效。";
         if (Resize is not ("none" or "long" or "short" or "width" or "height")) return "缩放方式无效。";
         if (!Lossless && Quality is < 0 or > 100) return "质量需为 0–100。";
         if (Resize != "none" && Pixels < 1) return "缩放尺寸需为正整数。";
         if (!Lossless && MaxSize < 0) return "目标体积不能为负数。";
-        if (Threads is < 1 or > 64) return "线程数需为 1–64。";
         return null;
     }
 }
@@ -96,6 +100,8 @@ public sealed record WorkerRequest
     public CompressionOptions Options { get; init; } = new();
     public AppConfig Config { get; init; } = new();
     public string EnginePath { get; init; } = "";
+    /// <summary>留空时按系统 PATH 查找 ffmpeg；非空用于测试注入替身。</summary>
+    public string FfmpegPath { get; init; } = "";
     // Fixed to ssh in the application; injectable for non-network execution-layer tests.
     public string SshPath { get; init; } = "ssh";
     public string StateDirectory { get; init; } = "";
@@ -126,6 +132,8 @@ public sealed record WorkerEvent
     public string OpenOutput { get; init; } = "";
     public bool PcAvailable { get; init; }
     public bool NasAvailable { get; init; }
+    public bool PcFfmpegAvailable { get; init; }
+    public bool NasFfmpegAvailable { get; init; }
     public bool Connected { get; init; }
     public int NasCores { get; init; }
     public long NasMemoryMb { get; init; }
@@ -152,8 +160,16 @@ public static class Display
         >= 1L << 10 => $"{bytes / 1024d:N1} KB",
         _ => $"{bytes} B"
     };
-    public static string Summary(WorkerEvent result)
+    public static string Summary(WorkerEvent result) => Summary(result, "image");
+    public static string Summary(WorkerEvent result, string taskKind)
     {
+        if (taskKind == "remux-ts")
+        {
+            if (result.DryRun) return $"预演完成：{result.Total} 个 TS 视频，跳过 {result.Skipped} 项。未生成文件。";
+            var remuxCounts = $"成功 {result.Succeeded} · 失败 {result.Failed} · 跳过 {result.Skipped}";
+            if (result.BeforeBytes <= 0) return remuxCounts;
+            return $"{remuxCounts}\n封装体积：{Bytes(result.BeforeBytes)} → {Bytes(result.AfterBytes)}";
+        }
         if (result.DryRun) return $"预演完成：{result.Total} 张图片，其他文件 {result.CopyTotal} 项，跳过 {result.Skipped} 项。未生成文件。";
         var counts = $"成功 {result.Succeeded} · 失败 {result.Failed} · 跳过 {result.Skipped}";
         if (result.CopyTotal > 0) counts += $" · 其他文件 {result.Copied}/{result.CopyTotal}";
